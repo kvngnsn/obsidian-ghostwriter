@@ -71,6 +71,6 @@ jobs:
         run: |
           gh release create "$VERSION" \
             --target "$GITHUB_SHA" \
-            --title "$VERSION" \
-            --notes "Duet $VERSION." \
+            --title "Duet Live $VERSION" \
+            --notes "Duet Live $VERSION — live Google Docs-style editing and sidebar presence for Antigravity (agy), Claude Code, and Codex." \
             plugin/dist/main.js plugin/dist/manifest.json plugin/dist/styles.css

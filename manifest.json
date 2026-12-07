@@ -1,10 +1,10 @@
 {
-  "id": "duet",
-  "name": "Duet",
-  "version": "0.6.0",
+  "id": "duet-live",
+  "name": "Duet Live",
+  "version": "0.7.0",
   "minAppVersion": "1.13.0",
-  "description": "Work with Claude Code or Codex in your notes. Mention an agent on a line, or chat in a conversation note. You see the agent edit the note live while you type.",
-  "author": "nathanaday",
-  "authorUrl": "https://github.com/nathanaday",
+  "description": "See live Google Docs-style edits, agent cursors, inline diffs, and sidebar highlights as Antigravity (agy), Claude Code, or Codex edit your Obsidian vault.",
+  "author": "kvngnsn (forked from nathanaday/obsidian-duet)",
+  "authorUrl": "https://github.com/kvngnsn/obsidian-duet-live",
   "isDesktopOnly": true
 }

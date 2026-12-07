@@ -12,7 +12,11 @@ export default defineConfig([
       // In the settings text, "cursor" is the text cursor, not the Cursor editor. Key names, acronyms and environment variables keep their case.
       'obsidianmd/ui/sentence-case': [
         'warn',
-        { brands: DEFAULT_BRANDS.filter((brand) => brand !== 'Cursor'), ignoreWords: ['Enter', 'MCP'], ignoreRegex: ['[A-Z][A-Z_]+='] },
+        {
+          brands: [...DEFAULT_BRANDS.filter((brand) => brand !== 'Cursor'), 'Antigravity', 'Claude Code', 'Codex', 'Duet Live'],
+          ignoreWords: ['Enter', 'MCP', 'agy'],
+          ignoreRegex: ['[A-Z][A-Z_]+='],
+        },
       ],
     },
   },

@@ -1,7 +1,46 @@
-import { type App, PluginSettingTab, type SettingDefinitionGroup, type SettingDefinitionItem } from 'obsidian';
+import { type App, Notice, PluginSettingTab, type SettingDefinitionGroup, type SettingDefinitionItem } from 'obsidian';
 import type { ApprovalSetting, Harness } from 'yami/agent';
 import { HARNESS_COLORS } from 'yami/obsidian';
+import { installAgentHooks, uninstallAgentHooks } from './live/hook-installer.ts';
+import { DEFAULT_LIVE_COLORS } from './live/protocol.ts';
 import type DuetPlugin from './main.ts';
+
+export interface LiveSettings {
+  /** Enable the local HTTP bridge and live presence tracking for external coding agents. */
+  enabled: boolean;
+  /** Preferred loopback port (127.0.0.1). Falls back to an ephemeral port if another vault uses it. */
+  port: number;
+  /** Highlight actively edited and recently edited files (and parent folders) in the file explorer sidebar. */
+  sidebarHighlights: boolean;
+  /** Show persistent Google Docs-style diff highlights and line bars in open notes. */
+  editorHighlights: boolean;
+  /** Render a compact inline strikethrough chip where an agent removed or replaced text. */
+  showDeletedInline: boolean;
+  /** How long inline diff highlights remain visible after an edit (seconds). */
+  highlightSeconds: number;
+  /** How long finished files keep a calm badge in the sidebar (seconds). */
+  sidebarLingerSeconds: number;
+  /** Detect external file edits even when agent hooks are not configured. */
+  watchUnhookedEdits: boolean;
+  colors: {
+    antigravity: string;
+    claude: string;
+    codex: string;
+    external: string;
+  };
+}
+
+export const DEFAULT_LIVE_SETTINGS: LiveSettings = {
+  enabled: true,
+  port: 27124,
+  sidebarHighlights: true,
+  editorHighlights: true,
+  showDeletedInline: true,
+  highlightSeconds: 45,
+  sidebarLingerSeconds: 30,
+  watchUnhookedEdits: true,
+  colors: { ...DEFAULT_LIVE_COLORS },
+};
 
 export interface AgentProfile {
   /** The tag without `@`. */
@@ -36,6 +75,8 @@ export interface DuetSettings {
   commentColor: string;
   /** Every SKILL.md and AGENT.md in a named folder of the vault is a skill or an agent of the agents. */
   vaultSkills: boolean;
+  /** Live presence and sidebar highlighting for external agents (Antigravity, Claude Code, Codex). */
+  live: LiveSettings;
 }
 
 /** The highlight color of comments until the person picks one. */
@@ -52,11 +93,20 @@ export const DEFAULT_SETTINGS: DuetSettings = {
   lens: false,
   commentColor: DEFAULT_COMMENT_COLOR,
   vaultSkills: false,
+  live: structuredClone(DEFAULT_LIVE_SETTINGS),
 };
 
 /** Fills in settings that older versions of the plugin did not save. */
 export function upgradeSettings(saved: Partial<DuetSettings> | undefined): DuetSettings {
   const settings = { ...structuredClone(DEFAULT_SETTINGS), ...saved };
+  settings.live = {
+    ...structuredClone(DEFAULT_LIVE_SETTINGS),
+    ...saved?.live,
+    colors: {
+      ...DEFAULT_LIVE_SETTINGS.colors,
+      ...saved?.live?.colors,
+    },
+  };
   settings.profiles = settings.profiles.map((profile) => ({
     ...DEFAULT_SETTINGS.profiles[0]!,
     ...profile,
@@ -150,6 +200,7 @@ export class DuetSettingTab extends PluginSettingTab {
         desc: this.recognized(),
         visible: () => this.plugin.settings.vaultSkills,
       },
+      this.liveGroup(),
       ...profiles.map((profile, index) => this.agentGroup(profile, index)),
       {
         name: 'Add agent',
@@ -160,6 +211,7 @@ export class DuetSettingTab extends PluginSettingTab {
   }
 
   getControlValue(key: string): unknown {
+    if (key.startsWith('live.')) return this.getLiveValue(key.slice('live.'.length));
     const agent = parseAgentKey(key);
     if (agent) return this.plugin.settings.profiles[agent.index]?.[agent.field];
     return this.plugin.settings[key as keyof DuetSettings];
@@ -167,6 +219,12 @@ export class DuetSettingTab extends PluginSettingTab {
 
   async setControlValue(key: string, value: unknown): Promise<void> {
     const { settings } = this.plugin;
+    if (key.startsWith('live.')) {
+      this.setLiveValue(key.slice('live.'.length), value);
+      await this.plugin.saveSettings();
+      if (key === 'live.enabled' || key === 'live.port') this.update();
+      return;
+    }
     const agent = parseAgentKey(key);
     if (!agent) {
       if (key === 'conversationFolder') settings.conversationFolder = String(value).trim().replace(/^\/+|\/+$/g, '');
@@ -239,6 +297,154 @@ export class DuetSettingTab extends PluginSettingTab {
       this.update();
     };
     field.addEventListener('blur', blurred);
+  }
+
+  private liveGroup(): SettingDefinitionGroup {
+    const port = this.plugin.bridge.port;
+    const statusDesc = !this.plugin.settings.live.enabled
+      ? 'Local bridge is turned off.'
+      : port
+        ? `Listening on http://127.0.0.1:${port}/event. External edits from Antigravity, Claude Code, and Codex stream live into open notes and highlight active files in the sidebar.`
+        : 'Starting local bridge server…';
+
+    return {
+      type: 'group',
+      heading: 'Live external agents',
+      items: [
+        {
+          name: 'Watch external agents',
+          desc: statusDesc,
+          control: { type: 'toggle', key: 'live.enabled' },
+        },
+        {
+          name: 'Install agent hooks',
+          desc: 'Writes ~/.obsidian-duet-live/agent-hook.mjs and merges non-destructive observer hooks into Antigravity (~/.gemini/config/hooks.json), Claude Code (~/.claude/settings.json), and Codex (~/.codex/hooks.json).',
+          action: () => void this.installHooks(),
+        },
+        {
+          name: 'Remove agent hooks',
+          desc: 'Removes Duet Live observer entries from Antigravity, Claude Code, and Codex without touching your other hooks.',
+          action: () => void this.uninstallHooks(),
+        },
+        {
+          name: 'Highlight active files in sidebar',
+          desc: 'Shows a live colored badge on files currently being edited and a dot on parent folders in the file explorer.',
+          control: { type: 'toggle', key: 'live.sidebarHighlights' },
+        },
+        {
+          name: 'Show live diff highlights in editor',
+          desc: 'Keeps recently changed spans highlighted in the agent color with a left-edge line bar.',
+          control: { type: 'toggle', key: 'live.editorHighlights' },
+        },
+        {
+          name: 'Show deleted text inline',
+          desc: 'Displays a compact strikethrough chip where an agent removed or replaced text, similar to suggesting mode.',
+          visible: () => this.plugin.settings.live.editorHighlights,
+          control: { type: 'toggle', key: 'live.showDeletedInline' },
+        },
+        {
+          name: 'Detect unhooked external edits',
+          desc: 'Also highlight disk edits made by external scripts or agents whose hooks are not installed yet.',
+          control: { type: 'toggle', key: 'live.watchUnhookedEdits' },
+        },
+        {
+          name: 'Editor highlight duration (seconds)',
+          desc: 'How long inline diff highlights stay visible before fading out.',
+          control: {
+            type: 'number',
+            key: 'live.highlightSeconds',
+            min: 0,
+            validate: (sec) => (Number.isFinite(sec) && sec >= 0 ? undefined : 'Enter 0 or a positive number of seconds.'),
+          },
+        },
+        {
+          name: 'Sidebar badge linger (seconds)',
+          desc: 'How long a finished file keeps a calm badge in the sidebar after the edit ends.',
+          control: {
+            type: 'number',
+            key: 'live.sidebarLingerSeconds',
+            min: 0,
+            validate: (sec) => (Number.isFinite(sec) && sec >= 0 ? undefined : 'Enter 0 or a positive number of seconds.'),
+          },
+        },
+        {
+          name: 'Local bridge port',
+          desc: 'Loopback port on 127.0.0.1. If another Obsidian vault already uses this port, an ephemeral port is chosen automatically.',
+          control: {
+            type: 'number',
+            key: 'live.port',
+            min: 1024,
+            max: 65535,
+            validate: (value) => (Number.isInteger(value) && value >= 1024 && value <= 65535 ? undefined : 'Enter a port between 1024 and 65535.'),
+          },
+        },
+        {
+          name: 'Antigravity color',
+          desc: 'Cursor, diff highlight, and sidebar badge color for Antigravity (agy).',
+          control: { type: 'color', key: 'live.colors.antigravity' },
+        },
+        {
+          name: 'Claude Code color',
+          desc: 'Cursor, diff highlight, and sidebar badge color for external Claude Code sessions.',
+          control: { type: 'color', key: 'live.colors.claude' },
+        },
+        {
+          name: 'Codex color',
+          desc: 'Cursor, diff highlight, and sidebar badge color for external Codex sessions.',
+          control: { type: 'color', key: 'live.colors.codex' },
+        },
+      ],
+    };
+  }
+
+  private getLiveValue(field: string): unknown {
+    const { live } = this.plugin.settings;
+    if (field.startsWith('colors.')) {
+      const colorKey = field.slice('colors.'.length) as keyof LiveSettings['colors'];
+      return live.colors[colorKey];
+    }
+    return live[field as keyof LiveSettings];
+  }
+
+  private setLiveValue(field: string, value: unknown): void {
+    const { live } = this.plugin.settings;
+    if (field.startsWith('colors.')) {
+      const colorKey = field.slice('colors.'.length) as keyof LiveSettings['colors'];
+      live.colors[colorKey] = String(value) || DEFAULT_LIVE_SETTINGS.colors[colorKey];
+      return;
+    }
+    switch (field) {
+      case 'enabled':
+      case 'sidebarHighlights':
+      case 'editorHighlights':
+      case 'showDeletedInline':
+      case 'watchUnhookedEdits':
+        live[field] = Boolean(value);
+        break;
+      case 'port':
+      case 'highlightSeconds':
+      case 'sidebarLingerSeconds':
+        live[field] = Number(value);
+        break;
+    }
+  }
+
+  private async installHooks(): Promise<void> {
+    try {
+      const report = await installAgentHooks();
+      new Notice(`Installed Duet Live hooks for Antigravity, Claude Code, and Codex (${report.updated.length} configs updated).`);
+    } catch (error) {
+      new Notice(`Could not install agent hooks: ${(error as Error).message}`);
+    }
+  }
+
+  private async uninstallHooks(): Promise<void> {
+    try {
+      const report = await uninstallAgentHooks();
+      new Notice(`Removed Duet Live hooks (${report.updated.length} configs cleaned).`);
+    } catch (error) {
+      new Notice(`Could not remove agent hooks: ${(error as Error).message}`);
+    }
   }
 
   private agentGroup(profile: AgentProfile, index: number): SettingDefinitionGroup {

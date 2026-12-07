@@ -7,6 +7,12 @@ import { Comments } from './comments/comments.ts';
 import { ContributionLedger } from './contributions/ledger.ts';
 import { ContributionLens } from './contributions/lens.ts';
 import { enterTrigger } from './enter-trigger.ts';
+import { LiveActivityTracker } from './live/activity.ts';
+import { ExternalAgentBridge } from './live/bridge.ts';
+import { LiveEditOverlay } from './live/editor-overlay.ts';
+import { installAgentHooks } from './live/hook-installer.ts';
+import { SidebarHighlighter } from './live/sidebar.ts';
+import { LiveStatusBar } from './live/status-bar.ts';
 import { mentionTags, tagPostProcessor, type TagStyle } from './mention-tags.ts';
 import { MentionAgents } from './mentions.ts';
 import { displayName, type DuetSettings, DuetSettingTab, profileNamed, upgradeSettings } from './settings.ts';
@@ -27,7 +33,13 @@ export default class DuetPlugin extends Plugin {
   lens!: ContributionLens;
   comments!: Comments;
   vaultSkills!: VaultSkills;
+  liveActivity!: LiveActivityTracker;
+  liveOverlay!: LiveEditOverlay;
+  sidebarHighlighter!: SidebarHighlighter;
+  liveStatusBar!: LiveStatusBar;
+  bridge!: ExternalAgentBridge;
   private settingTab!: DuetSettingTab;
+  private stopActivityOverlaySync?: () => void;
   /** For other plugins: `app.plugins.getPlugin('duet')?.api`. */
   api!: DuetApi;
   private sessions: SessionIds = {};
@@ -66,7 +78,39 @@ export default class DuetPlugin extends Plugin {
     this.yami.hub.observe(this.ledger);
     this.lens = new ContributionLens(this.app, this.ledger, () => this.settings.lens);
     this.ledger.onChange((path) => this.lens.refresh(path));
-    this.registerEditorExtension([this.lens.extension(), mentionTags(() => this.tagStyles())]);
+
+    this.liveActivity = new LiveActivityTracker({
+      lingerMs: () => Math.max(0, this.settings.live.sidebarLingerSeconds) * 1000,
+    });
+    this.liveOverlay = new LiveEditOverlay(this.app, {
+      enabled: () => this.settings.live.enabled && this.settings.live.editorHighlights,
+      showDeletedInline: () => this.settings.live.showDeletedInline,
+      highlightMs: () => Math.max(0, this.settings.live.highlightSeconds) * 1000,
+      activity: this.liveActivity,
+      onDocOpened: (path, text) => this.bridge?.recordDocOpened(path, text),
+      onUserDocChange: (path, text) => this.bridge?.recordUserDocChange(path, text),
+    });
+    this.stopActivityOverlaySync = this.liveActivity.subscribe(() => this.liveOverlay.refreshBanners());
+    this.sidebarHighlighter = new SidebarHighlighter(
+      this.app,
+      this.liveActivity,
+      () => this.settings.live.enabled && this.settings.live.sidebarHighlights,
+    );
+    this.sidebarHighlighter.install(this);
+    this.bridge = new ExternalAgentBridge(this.app, this.yami.hub, this.liveActivity, this.liveOverlay, {
+      enabled: () => this.settings.live.enabled,
+      port: () => this.settings.live.port,
+      animate: () => this.settings.animate,
+      watchUnhookedEdits: () => this.settings.live.watchUnhookedEdits,
+      colors: () => this.settings.live.colors,
+    });
+    this.bridge.install(this);
+    this.liveStatusBar = new LiveStatusBar(this, this.liveActivity, {
+      onJump: () => void this.bridge.jumpToActiveEdit(),
+      onClear: () => this.bridge.clearAll(),
+    });
+
+    this.registerEditorExtension([this.lens.extension(), this.liveOverlay.extension(), mentionTags(() => this.tagStyles())]);
     this.registerMarkdownPostProcessor(this.lens.postProcessor);
     this.registerMarkdownPostProcessor(tagPostProcessor(() => this.tagStyles()));
 
@@ -136,11 +180,56 @@ export default class DuetPlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: 'jump-to-active-edit',
+      name: 'Jump to active agent edit',
+      callback: async () => {
+        const jumped = await this.bridge.jumpToActiveEdit();
+        if (!jumped) new Notice('No active or recent agent edits to jump to.');
+      },
+    });
+
+    this.addCommand({
+      id: 'clear-live-highlights',
+      name: 'Clear live edit highlights and sidebar badges',
+      callback: () => {
+        this.bridge.clearAll();
+      },
+    });
+
+    this.addCommand({
+      id: 'toggle-live-deleted-inline',
+      name: 'Toggle inline deleted text in live diffs',
+      callback: async () => {
+        this.settings.live.showDeletedInline = !this.settings.live.showDeletedInline;
+        await this.saveSettings();
+        new Notice(this.settings.live.showDeletedInline ? 'Showing inline deleted text in live diffs.' : 'Hiding inline deleted text in live diffs.');
+      },
+    });
+
+    this.addCommand({
+      id: 'install-agent-hooks',
+      name: 'Install hooks for Antigravity, Claude Code, and Codex',
+      callback: async () => {
+        try {
+          const report = await installAgentHooks();
+          new Notice(`Installed Duet Live hooks (${report.updated.length} agent configs updated).`);
+        } catch (error) {
+          new Notice(`Could not install agent hooks: ${(error as Error).message}`);
+        }
+      },
+    });
+
     this.settingTab = new DuetSettingTab(this.app, this);
     this.addSettingTab(this.settingTab);
   }
 
   onunload(): void {
+    this.stopActivityOverlaySync?.();
+    this.liveStatusBar?.destroy();
+    this.sidebarHighlighter?.destroy();
+    this.liveActivity?.destroy();
+    void this.bridge?.destroy();
     void this.ledger.flush();
     void this.comments.flush();
   }
@@ -152,6 +241,9 @@ export default class DuetPlugin extends Plugin {
     this.comments.marks.refresh();
     this.refreshEditors();
     this.vaultSkills.refresh();
+    this.liveOverlay.refreshSettings();
+    this.sidebarHighlighter.refresh();
+    await this.bridge.syncSettings();
   }
 
   /** The vault's skills or agents changed: the agents get new options, and the settings tab shows the list. */

@@ -33,7 +33,7 @@ export async function launchObsidian({ vault: source = 'test/fixtures/sample-vau
   const root = await mkdtemp(path.join(tmpdir(), 'duet-obsidian-'));
   const vault = path.join(root, 'vault');
   const profile = path.join(root, 'profile');
-  const pluginDir = path.join(vault, '.obsidian/plugins/duet');
+  const pluginDir = path.join(vault, '.obsidian/plugins/duet-live');
 
   await cp(source, vault, { recursive: true });
   await mkdir(pluginDir, { recursive: true });
@@ -58,9 +58,9 @@ export async function launchObsidian({ vault: source = 'test/fixtures/sample-vau
       // The plugin is not in community-plugins.json yet, so turning on community plugins loads nothing,
       // and enablePluginAndSave loads it exactly once.
       plugins.setEnable(true);
-      await plugins.enablePluginAndSave('duet');
+      await plugins.enablePluginAndSave('duet-live');
     });
-    await page.waitForFunction(() => !!(window as any).app.plugins.plugins.duet, undefined, { timeout: 10_000 });
+    await page.waitForFunction(() => !!(window as any).app.plugins.plugins['duet-live'], undefined, { timeout: 10_000 });
     // Turning on community plugins opens the settings window a moment later. It would take the keyboard.
     await page.waitForSelector('.modal-container', { timeout: 3_000 }).catch(() => undefined);
     for (let attempt = 0; attempt < 5 && (await page.$('.modal-container')); attempt++) {

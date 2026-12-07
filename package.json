@@ -1,7 +1,7 @@
 {
-  "name": "obsidian-duet",
-  "version": "0.6.0",
-  "description": "Work with Claude Code or Codex in your Obsidian notes.",
+  "name": "obsidian-duet-live",
+  "version": "0.7.0",
+  "description": "Live Google Docs-style agent edits and sidebar highlights in Obsidian for Antigravity (agy), Claude Code, and Codex (fork of nathanaday/obsidian-duet).",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -10,7 +10,10 @@
     "test": "vitest run test/unit",
     "plugin:build": "node scripts/plugin.mjs",
     "plugin:dev": "node scripts/dev-vault.mjs && node scripts/plugin.mjs --vault dev-vault --watch",
+    "hooks:install": "node scripts/install-hooks.mjs",
+    "hooks:uninstall": "node scripts/install-hooks.mjs --uninstall",
     "test:obsidian": "vitest run test/obsidian",
+    "test:live": "vitest run test/obsidian/live-presence.test.ts",
     "screenshots": "tsx scripts/screenshots/capture.ts",
     "set-version": "node scripts/set-version.mjs"
   },
