@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -83,6 +83,62 @@ describe('GitHub repo detection', () => {
       const detector = new GitHubRepoDetector(mirror, index);
       expect(detector.repoForFolder('my-repo')).toEqual({ slug: 'kvngnsn/my-repo', remote: 'origin' });
       expect(detector.repoForFolder('local-only')).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('supports copy-mode mirror vaults (for iCloud mobile sync) with explicit files/dirs and GitHub badges', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gw-copy-mirror-'));
+    try {
+      const realProjects = path.join(root, 'Projects');
+      const realCfg = path.join(root, 'GEMINI.md');
+      const realMemDir = path.join(root, 'memory');
+      const icloudVault = path.join(root, 'iCloudVault');
+
+      await mkdir(path.join(realProjects, 'demo-repo', '.git'), { recursive: true });
+      await writeFile(
+        path.join(realProjects, 'demo-repo', '.git', 'config'),
+        '[remote "origin"]\n  url = https://github.com/kvngnsn/demo-repo.git\n',
+        'utf8',
+      );
+      const srcNote = path.join(realProjects, 'demo-repo', 'README.md');
+      await writeFile(srcNote, '# v1\n', 'utf8');
+      await writeFile(realCfg, '# Rules v1\n', 'utf8');
+      await mkdir(realMemDir, { recursive: true });
+      await writeFile(path.join(realMemDir, 'MEMORY.md'), '# Mem v1\n', 'utf8');
+
+      await mkdir(path.join(icloudVault, 'demo-repo'), { recursive: true });
+      await writeFile(
+        path.join(icloudVault, MIRROR_CONFIG_FILE),
+        JSON.stringify({
+          mode: 'copy',
+          sourceRoot: realProjects,
+          files: { 'Global/GEMINI.md': realCfg },
+          dirs: { 'Memories/Home': realMemDir },
+          extensions: ['.md'],
+        }),
+        'utf8',
+      );
+
+      const index = new VaultMirrorIndex(icloudVault);
+      await index.refresh();
+
+      // Copy-mode creates real regular files (not symlinks!) on edit_end/autoLink.
+      expect(await index.resolveExternalPath(srcNote, undefined, { autoLink: true })).toBe('demo-repo/README.md');
+      const copiedStat = await lstat(path.join(icloudVault, 'demo-repo', 'README.md'));
+      expect(copiedStat.isSymbolicLink()).toBe(false);
+      expect(await readFile(path.join(icloudVault, 'demo-repo', 'README.md'), 'utf8')).toBe('# v1\n');
+
+      // Explicit files & dirs also sync copies cleanly.
+      expect(await index.resolveExternalPath(realCfg, undefined, { autoLink: true })).toBe('Global/GEMINI.md');
+      expect(await readFile(path.join(icloudVault, 'Global', 'GEMINI.md'), 'utf8')).toBe('# Rules v1\n');
+      expect(await index.resolveExternalPath(path.join(realMemDir, 'MEMORY.md'), undefined, { autoLink: true })).toBe('Memories/Home/MEMORY.md');
+      expect(await readFile(path.join(icloudVault, 'Memories', 'Home', 'MEMORY.md'), 'utf8')).toBe('# Mem v1\n');
+
+      // GitHub badge resolves through sourceRoot even with zero .git inside iCloud.
+      const detector = new GitHubRepoDetector(icloudVault, index);
+      expect(detector.repoForFolder('demo-repo')).toEqual({ slug: 'kvngnsn/demo-repo', remote: 'origin' });
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { lstat, mkdir, readdir, readFile, realpath, symlink } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readdir, readFile, realpath, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { isIgnoredVaultPath, toPosix } from './protocol.ts';
 
@@ -7,10 +7,16 @@ export const MIRROR_CONFIG_FILE = '.ghostwriter-mirror.json';
 
 export interface MirrorConfig {
   /** Source directory mirrored by this vault (e.g. `/Users/kvngnsn/Projects`). */
-  sourceRoot: string;
-  /** Folder names or relative prefixes to exclude when auto-linking new files. */
+  sourceRoot?: string;
+  /** `'symlink'` (default) or `'copy'` (for iCloud Drive vaults where symlinks do not sync to mobile). */
+  mode?: 'symlink' | 'copy';
+  /** Explicit vault-relative file -> real absolute file mappings (e.g. `agentic_configs`). */
+  files?: Record<string, string>;
+  /** Explicit vault-relative folder -> real absolute folder mappings (e.g. `Memories/Claude Code - Home`). */
+  dirs?: Record<string, string>;
+  /** Folder names or relative prefixes to exclude when auto-linking/syncing new files. */
   excludeDirs?: string[];
-  /** File extensions allowed when auto-linking new files (default: `['.md']`). */
+  /** File extensions allowed when auto-linking/syncing new files (default: `['.md']`). */
   extensions?: string[];
 }
 
@@ -76,15 +82,37 @@ export class VaultMirrorIndex {
       }
     }
 
+    if (this.config?.files) {
+      for (const [vaultRel, targetAbs] of Object.entries(this.config.files)) {
+        const cleanRel = toPosix(vaultRel).replace(/^\/+|\/+$/g, '');
+        if (!cleanRel) continue;
+        const realTarget = await safeRealpath(targetAbs);
+        this.realFileToVault.set(realTarget, cleanRel);
+        const parentDir = path.dirname(realTarget);
+        if (!isInside(parentDir, vaultResolved)) rootSet.add(parentDir);
+      }
+    }
+
+    if (this.config?.dirs) {
+      for (const [vaultRel, targetAbs] of Object.entries(this.config.dirs)) {
+        const cleanRel = toPosix(vaultRel).replace(/^\/+|\/+$/g, '');
+        if (!cleanRel) continue;
+        const realTarget = await safeRealpath(targetAbs);
+        this.realDirToVault.set(realTarget, cleanRel);
+        this.vaultFolderToReal.set(cleanRel, realTarget);
+        if (!isInside(realTarget, vaultResolved)) rootSet.add(realTarget);
+      }
+    }
+
     await this.scanDir(this.vaultRootPath, '', vaultResolved, rootSet, 0);
     this.roots = compactRoots([...rootSet]);
   }
 
   /**
    * Resolves an external absolute/cwd-relative path to a vault-relative path using:
-   * 1. Direct symlink map (`realFileToVault`),
-   * 2. Symlinked ancestor folder map (`realDirToVault`),
-   * 3. Explicit `.ghostwriter-mirror.json` sourceRoot mapping (optionally auto-creating a symlink for new files).
+   * 1. Direct symlink or explicit `files` map (`realFileToVault`),
+   * 2. Symlinked or explicit `dirs` ancestor folder map (`realDirToVault`),
+   * 3. Explicit `.ghostwriter-mirror.json` sourceRoot mapping (optionally auto-linking or copying in `copy` mode).
    */
   async resolveExternalPath(
     rawPath: string | undefined,
@@ -98,20 +126,31 @@ export class VaultMirrorIndex {
         ? path.resolve(cwd, rawPath.trim())
         : path.resolve(this.vaultRootPath, rawPath.trim());
     const realCandidate = await safeRealpath(candidate);
+    const copyMode = this.config?.mode === 'copy';
 
     const exact = this.realFileToVault.get(realCandidate) ?? this.realFileToVault.get(candidate);
-    if (exact) return exact;
+    if (exact) {
+      if (copyMode && options.autoLink) {
+        await syncFileCopy(realCandidate, path.join(this.vaultRootPath, exact));
+      }
+      return exact;
+    }
 
-    // Check symlinked parent directories (e.g. `~/agentic_configs/Memories/Claude Home/...`).
+    // Check symlinked or explicit parent directories (e.g. `~/agentic_configs/Memories/Claude Code - Home/...`).
     for (const [realDir, vaultDir] of this.realDirToVault) {
       const rel = path.relative(realDir, realCandidate);
       if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
         const joined = toPosix(vaultDir ? `${vaultDir}/${rel}` : rel);
-        if (!isIgnoredVaultPath(joined, this.configDir)) return joined;
+        if (!isIgnoredVaultPath(joined, this.configDir)) {
+          if (copyMode && options.autoLink) {
+            await syncFileCopy(realCandidate, path.join(this.vaultRootPath, joined));
+          }
+          return joined;
+        }
       }
     }
 
-    // Check explicit `.ghostwriter-mirror.json` sourceRoot (e.g. `~/Projects_MD` -> `/Users/kvngnsn/Projects`).
+    // Check explicit `.ghostwriter-mirror.json` sourceRoot (e.g. `Projects_MD` -> `/Users/kvngnsn/Projects`).
     if (this.config?.sourceRoot) {
       const realSource = await safeRealpath(this.config.sourceRoot);
       const rel = path.relative(realSource, realCandidate);
@@ -122,19 +161,29 @@ export class VaultMirrorIndex {
         const matchesExt = allowedExts.length === 0 || allowedExts.some((ext) => posixRel.toLowerCase().endsWith(ext.toLowerCase()));
         if (!matchesExt) return undefined;
 
-        const linkPath = path.join(this.vaultRootPath, posixRel);
-        if (options.autoLink && !existsSyncSafe(linkPath) && existsSyncSafe(realCandidate)) {
-          try {
-            await mkdir(path.dirname(linkPath), { recursive: true });
-            await symlink(realCandidate, linkPath);
-            this.realFileToVault.set(realCandidate, posixRel);
-          } catch {
-            // Ignore race if symlink was created concurrently.
+        const destPath = path.join(this.vaultRootPath, posixRel);
+        if (copyMode) {
+          if (options.autoLink && existsSyncSafe(realCandidate)) {
+            await syncFileCopy(realCandidate, destPath);
           }
-        }
-        if (existsSyncSafe(linkPath)) {
-          this.realFileToVault.set(realCandidate, posixRel);
-          return posixRel;
+          if (existsSyncSafe(destPath)) {
+            this.realFileToVault.set(realCandidate, posixRel);
+            return posixRel;
+          }
+        } else {
+          if (options.autoLink && !existsSyncSafe(destPath) && existsSyncSafe(realCandidate)) {
+            try {
+              await mkdir(path.dirname(destPath), { recursive: true });
+              await symlink(realCandidate, destPath);
+              this.realFileToVault.set(realCandidate, posixRel);
+            } catch {
+              // Ignore race if symlink was created concurrently.
+            }
+          }
+          if (existsSyncSafe(destPath)) {
+            this.realFileToVault.set(realCandidate, posixRel);
+            return posixRel;
+          }
         }
       }
     }
@@ -180,9 +229,15 @@ export class VaultMirrorIndex {
     try {
       const raw = await readFile(configPath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<MirrorConfig>;
-      if (typeof parsed.sourceRoot !== 'string' || !parsed.sourceRoot.trim()) return undefined;
+      const sourceRoot = typeof parsed.sourceRoot === 'string' && parsed.sourceRoot.trim() ? path.resolve(parsed.sourceRoot.trim()) : undefined;
+      const files = parsePathRecord(parsed.files);
+      const dirs = parsePathRecord(parsed.dirs);
+      if (!sourceRoot && !files && !dirs) return undefined;
       return {
-        sourceRoot: path.resolve(parsed.sourceRoot.trim()),
+        sourceRoot,
+        mode: parsed.mode === 'copy' ? 'copy' : 'symlink',
+        files,
+        dirs,
         excludeDirs: Array.isArray(parsed.excludeDirs)
           ? parsed.excludeDirs.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
           : undefined,
@@ -290,5 +345,33 @@ function existsSyncSafe(target: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+function parsePathRecord(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === 'string' && k.trim() && v.trim()) {
+      out[k.trim()] = path.resolve(v.trim());
+      count++;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+async function syncFileCopy(srcAbs: string, destAbs: string): Promise<void> {
+  try {
+    if (!existsSyncSafe(srcAbs)) return;
+    const srcBuf = await readFile(srcAbs);
+    if (existsSyncSafe(destAbs)) {
+      const destBuf = await readFile(destAbs).catch(() => undefined);
+      if (destBuf && destBuf.equals(srcBuf)) return;
+    }
+    await mkdir(path.dirname(destAbs), { recursive: true });
+    await copyFile(srcAbs, destAbs);
+  } catch {
+    // Ignore transient read/copy errors.
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "obsidian-ghostwriter",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Obsidian Ghostwriter: live Google Docs-style agent edits, sidebar presence, symlink mirror support, and GitHub repo badges for Antigravity (agy), Claude Code, and Codex (fork of nathanaday/obsidian-duet).",
   "license": "MIT",
   "type": "module",

@@ -1,7 +1,7 @@
 {
   "id": "obsidian-ghostwriter",
   "name": "Obsidian Ghostwriter",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "minAppVersion": "1.13.0",
   "description": "See live Google Docs-style edits, agent cursors, inline diffs, sidebar highlights, and GitHub repo badges as Antigravity (agy), Claude Code, or Codex edit your vault.",
   "author": "kvngnsn (forked from nathanaday/obsidian-duet)",
