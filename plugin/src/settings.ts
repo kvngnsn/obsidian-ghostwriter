@@ -12,6 +12,8 @@ export interface LiveSettings {
   port: number;
   /** Highlight actively edited and recently edited files (and parent folders) in the file explorer sidebar. */
   sidebarHighlights: boolean;
+  /** Show a subtle GitHub icon badge on folders backed by a GitHub repository. */
+  githubBadges: boolean;
   /** Show persistent Google Docs-style diff highlights and line bars in open notes. */
   editorHighlights: boolean;
   /** Render a compact inline strikethrough chip where an agent removed or replaced text. */
@@ -34,6 +36,7 @@ export const DEFAULT_LIVE_SETTINGS: LiveSettings = {
   enabled: true,
   port: 27124,
   sidebarHighlights: true,
+  githubBadges: true,
   editorHighlights: true,
   showDeletedInline: true,
   highlightSeconds: 45,
@@ -318,18 +321,23 @@ export class DuetSettingTab extends PluginSettingTab {
         },
         {
           name: 'Install agent hooks',
-          desc: 'Writes ~/.obsidian-duet-live/agent-hook.mjs and merges non-destructive observer hooks into Antigravity (~/.gemini/config/hooks.json), Claude Code (~/.claude/settings.json), and Codex (~/.codex/hooks.json).',
+          desc: 'Writes ~/.obsidian-ghostwriter/agent-hook.mjs and merges non-destructive observer hooks into Antigravity (~/.gemini/config/hooks.json), Claude Code (~/.claude/settings.json), and Codex (~/.codex/hooks.json).',
           action: () => void this.installHooks(),
         },
         {
           name: 'Remove agent hooks',
-          desc: 'Removes Duet Live observer entries from Antigravity, Claude Code, and Codex without touching your other hooks.',
+          desc: 'Removes Obsidian Ghostwriter observer entries from Antigravity, Claude Code, and Codex without touching your other hooks.',
           action: () => void this.uninstallHooks(),
         },
         {
           name: 'Highlight active files in sidebar',
           desc: 'Shows a live colored badge on files currently being edited and a dot on parent folders in the file explorer.',
           control: { type: 'toggle', key: 'live.sidebarHighlights' },
+        },
+        {
+          name: 'Show GitHub repo icon on folders',
+          desc: 'Displays a subtle GitHub icon on sidebar folders whose Git config points to a GitHub repository (also works in symlink-mirror vaults).',
+          control: { type: 'toggle', key: 'live.githubBadges' },
         },
         {
           name: 'Show live diff highlights in editor',
@@ -416,6 +424,7 @@ export class DuetSettingTab extends PluginSettingTab {
     switch (field) {
       case 'enabled':
       case 'sidebarHighlights':
+      case 'githubBadges':
       case 'editorHighlights':
       case 'showDeletedInline':
       case 'watchUnhookedEdits':
@@ -432,7 +441,7 @@ export class DuetSettingTab extends PluginSettingTab {
   private async installHooks(): Promise<void> {
     try {
       const report = await installAgentHooks();
-      new Notice(`Installed Duet Live hooks for Antigravity, Claude Code, and Codex (${report.updated.length} configs updated).`);
+      new Notice(`Installed Obsidian Ghostwriter hooks for Antigravity, Claude Code, and Codex (${report.updated.length} configs updated).`);
     } catch (error) {
       new Notice(`Could not install agent hooks: ${(error as Error).message}`);
     }
@@ -441,7 +450,7 @@ export class DuetSettingTab extends PluginSettingTab {
   private async uninstallHooks(): Promise<void> {
     try {
       const report = await uninstallAgentHooks();
-      new Notice(`Removed Duet Live hooks (${report.updated.length} configs cleaned).`);
+      new Notice(`Removed Obsidian Ghostwriter hooks (${report.updated.length} configs cleaned).`);
     } catch (error) {
       new Notice(`Could not remove agent hooks: ${(error as Error).message}`);
     }

@@ -5,26 +5,29 @@ import path from 'node:path';
 
 export interface VaultInstanceRecord {
   vaultPath: string;
+  /** Additional real filesystem roots mirrored via symlinks into this vault. */
+  mirrorRoots?: string[];
   port: number;
   pid: number;
   updatedAt: number;
 }
 
-export const REGISTRY_DIR = path.join(homedir(), '.obsidian-duet-live');
+export const REGISTRY_DIR = path.join(homedir(), '.obsidian-ghostwriter');
 export const REGISTRY_FILE = path.join(REGISTRY_DIR, 'instances.json');
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 export interface BridgeServerCallbacks {
   vaultPath: string;
+  getMirrorRoots?: () => string[];
   onEvent: (payload: unknown, hintAgent?: string) => Promise<{ matched: boolean; paths: string[] }>;
   getSummary: () => { activeFiles: string[]; recentFiles: string[] };
 }
 
 /**
  * Lightweight loopback HTTP server (`127.0.0.1`) that receives live edit hook events from
- * Antigravity (`agy`), Claude Code, and Codex, and registers this vault window in
- * `~/.obsidian-duet-live/instances.json` so multiple open Obsidian vaults coexist cleanly.
+ * Antigravity (`agy`), Claude Code, and Codex, and registers this vault window (plus any
+ * mirrored symlink roots) in `~/.obsidian-ghostwriter/instances.json`.
  */
 export class LiveBridgeServer {
   private server: Server | undefined;
@@ -58,9 +61,16 @@ export class LiveBridgeServer {
     this.server = server;
     this.boundPort = port;
     await this.registerInstance(port).catch((error) => {
-      console.error('Duet Live: failed to write vault registry', error);
+      console.error('Obsidian Ghostwriter: failed to write vault registry', error);
     });
     return port;
+  }
+
+  async refreshRegistration(): Promise<void> {
+    if (!this.boundPort || this.closed) return;
+    await this.registerInstance(this.boundPort).catch((error) => {
+      console.error('Obsidian Ghostwriter: failed to refresh vault registry', error);
+    });
   }
 
   async stop(): Promise<void> {
@@ -82,8 +92,9 @@ export class LiveBridgeServer {
       res.end(
         JSON.stringify({
           ok: true,
-          plugin: 'duet-live',
+          plugin: 'obsidian-ghostwriter',
           vaultPath: this.callbacks.vaultPath,
+          mirrorRoots: this.callbacks.getMirrorRoots?.() ?? [],
           port: this.boundPort,
           ...summary,
         }),
@@ -112,10 +123,12 @@ export class LiveBridgeServer {
 
   private async registerInstance(port: number): Promise<void> {
     const resolvedVault = path.resolve(this.callbacks.vaultPath);
+    const mirrorRoots = this.callbacks.getMirrorRoots?.() ?? [];
     const registry = await readRegistry();
     pruneDeadProcesses(registry);
     registry[resolvedVault] = {
       vaultPath: resolvedVault,
+      ...(mirrorRoots.length ? { mirrorRoots } : {}),
       port,
       pid: process.pid,
       updatedAt: Date.now(),

@@ -1,6 +1,6 @@
 import type { EditorView } from '@codemirror/view';
 import { MarkdownView, Notice, Plugin, type TFile } from 'obsidian';
-import { createYami, type ObsidianYami, type SessionIds } from 'yami/obsidian';
+import { createYami, type ObsidianYami, type SessionIds, vaultRoot } from 'yami/obsidian';
 import { ProfileAgents } from './agents.ts';
 import type { DuetApi } from './api.ts';
 import { Comments } from './comments/comments.ts';
@@ -10,7 +10,9 @@ import { enterTrigger } from './enter-trigger.ts';
 import { LiveActivityTracker } from './live/activity.ts';
 import { ExternalAgentBridge } from './live/bridge.ts';
 import { LiveEditOverlay } from './live/editor-overlay.ts';
+import { GitHubRepoDetector } from './live/github-badges.ts';
 import { installAgentHooks } from './live/hook-installer.ts';
+import { VaultMirrorIndex } from './live/mirror.ts';
 import { SidebarHighlighter } from './live/sidebar.ts';
 import { LiveStatusBar } from './live/status-bar.ts';
 import { mentionTags, tagPostProcessor, type TagStyle } from './mention-tags.ts';
@@ -35,6 +37,8 @@ export default class DuetPlugin extends Plugin {
   vaultSkills!: VaultSkills;
   liveActivity!: LiveActivityTracker;
   liveOverlay!: LiveEditOverlay;
+  mirrorIndex!: VaultMirrorIndex;
+  githubDetector!: GitHubRepoDetector;
   sidebarHighlighter!: SidebarHighlighter;
   liveStatusBar!: LiveStatusBar;
   bridge!: ExternalAgentBridge;
@@ -91,11 +95,14 @@ export default class DuetPlugin extends Plugin {
       onUserDocChange: (path, text) => this.bridge?.recordUserDocChange(path, text),
     });
     this.stopActivityOverlaySync = this.liveActivity.subscribe(() => this.liveOverlay.refreshBanners());
-    this.sidebarHighlighter = new SidebarHighlighter(
-      this.app,
-      this.liveActivity,
-      () => this.settings.live.enabled && this.settings.live.sidebarHighlights,
-    );
+    const rootPath = vaultRoot(this.app);
+    this.mirrorIndex = new VaultMirrorIndex(rootPath, this.app.vault.configDir);
+    this.githubDetector = new GitHubRepoDetector(rootPath, this.mirrorIndex);
+    this.sidebarHighlighter = new SidebarHighlighter(this.app, this.liveActivity, {
+      showActivity: () => this.settings.live.enabled && this.settings.live.sidebarHighlights,
+      showGitHubBadges: () => this.settings.live.githubBadges,
+      githubDetector: this.githubDetector,
+    });
     this.sidebarHighlighter.install(this);
     this.bridge = new ExternalAgentBridge(this.app, this.yami.hub, this.liveActivity, this.liveOverlay, {
       enabled: () => this.settings.live.enabled,
@@ -103,6 +110,7 @@ export default class DuetPlugin extends Plugin {
       animate: () => this.settings.animate,
       watchUnhookedEdits: () => this.settings.live.watchUnhookedEdits,
       colors: () => this.settings.live.colors,
+      mirror: this.mirrorIndex,
     });
     this.bridge.install(this);
     this.liveStatusBar = new LiveStatusBar(this, this.liveActivity, {
@@ -213,10 +221,20 @@ export default class DuetPlugin extends Plugin {
       callback: async () => {
         try {
           const report = await installAgentHooks();
-          new Notice(`Installed Duet Live hooks (${report.updated.length} agent configs updated).`);
+          new Notice(`Installed Obsidian Ghostwriter hooks (${report.updated.length} agent configs updated).`);
         } catch (error) {
           new Notice(`Could not install agent hooks: ${(error as Error).message}`);
         }
+      },
+    });
+
+    this.addCommand({
+      id: 'refresh-mirror-and-badges',
+      name: 'Refresh symlink mirror index and GitHub repo badges',
+      callback: async () => {
+        await this.bridge.refreshMirrorIndex();
+        this.sidebarHighlighter.refresh();
+        new Notice('Refreshed symlink mirror index and GitHub repo badges.');
       },
     });
 

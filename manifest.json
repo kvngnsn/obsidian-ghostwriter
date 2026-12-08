@@ -1,10 +1,10 @@
 {
-  "id": "duet-live",
-  "name": "Duet Live",
-  "version": "0.7.0",
+  "id": "obsidian-ghostwriter",
+  "name": "Obsidian Ghostwriter",
+  "version": "0.8.0",
   "minAppVersion": "1.13.0",
-  "description": "See live Google Docs-style edits, agent cursors, inline diffs, and sidebar highlights as Antigravity (agy), Claude Code, or Codex edit your Obsidian vault.",
+  "description": "See live Google Docs-style edits, agent cursors, inline diffs, sidebar highlights, and GitHub repo badges as Antigravity (agy), Claude Code, or Codex edit your vault.",
   "author": "kvngnsn (forked from nathanaday/obsidian-duet)",
-  "authorUrl": "https://github.com/kvngnsn/obsidian-duet-live",
+  "authorUrl": "https://github.com/kvngnsn/obsidian-ghostwriter",
   "isDesktopOnly": true
 }

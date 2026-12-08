@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Obsidian Duet Live — observer hook for Antigravity (agy), Claude Code, and Codex.
+// Obsidian Ghostwriter — observer hook for Antigravity (agy), Claude Code, and Codex.
 // Never blocks or errors if Obsidian is closed; strictly talks to 127.0.0.1.
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
-const REGISTRY_FILE = path.join(homedir(), '.obsidian-duet-live', 'instances.json');
+const REGISTRY_FILE = path.join(homedir(), '.obsidian-ghostwriter', 'instances.json');
 const TIMEOUT_MS = 280;
 
 function parseArgs(argv) {
@@ -36,7 +36,6 @@ function extractCandidatePaths(payload) {
   add(payload.filePath);
   if (Array.isArray(payload.filePaths)) payload.filePaths.forEach(add);
 
-  // Antigravity camelCase args
   const agyArgs = payload.toolCall && typeof payload.toolCall === 'object' ? payload.toolCall.args : undefined;
   if (agyArgs && typeof agyArgs === 'object') {
     add(agyArgs.Path);
@@ -46,7 +45,6 @@ function extractCandidatePaths(payload) {
     add(agyArgs.path);
   }
 
-  // Claude Code / Codex tool_input
   const toolInput = payload.tool_input;
   if (typeof toolInput === 'string') {
     for (const line of toolInput.split(/\r?\n/)) {
@@ -69,8 +67,8 @@ function extractCandidatePaths(payload) {
   return paths;
 }
 
-function pathBelongsToVault(targetPath, vaultPath, cwd) {
-  const root = path.resolve(vaultPath);
+function pathBelongsToRoot(targetPath, rootPath, cwd) {
+  const root = path.resolve(rootPath);
   const resolved = path.isAbsolute(targetPath)
     ? path.resolve(targetPath)
     : cwd
@@ -80,15 +78,25 @@ function pathBelongsToVault(targetPath, vaultPath, cwd) {
   return resolved === root || (Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
-function cwdRelatesToVault(cwd, vaultPath) {
+function cwdRelatesToRoot(cwd, rootPath) {
   if (!cwd) return true;
-  const root = path.resolve(vaultPath);
+  const root = path.resolve(rootPath);
   const resolved = path.resolve(cwd);
   if (resolved === root) return true;
   const relA = path.relative(root, resolved);
   if (relA && !relA.startsWith('..') && !path.isAbsolute(relA)) return true;
   const relB = path.relative(resolved, root);
   return Boolean(relB && !relB.startsWith('..') && !path.isAbsolute(relB));
+}
+
+function instanceRoots(inst) {
+  const roots = [inst.vaultPath];
+  if (Array.isArray(inst.mirrorRoots)) {
+    for (const r of inst.mirrorRoots) {
+      if (typeof r === 'string' && r.trim()) roots.push(r);
+    }
+  }
+  return roots;
 }
 
 async function loadInstances() {
@@ -137,18 +145,18 @@ async function main() {
         (Array.isArray(payload.workspacePaths) && typeof payload.workspacePaths[0] === 'string' ? payload.workspacePaths[0] : '') ||
         process.cwd();
       const candidates = extractCandidatePaths(payload);
-      const targets = instances.filter((inst) =>
-        candidates.length
-          ? candidates.some((candidate) => pathBelongsToVault(candidate, inst.vaultPath, cwd))
-          : cwdRelatesToVault(cwd, inst.vaultPath),
-      );
+      const targets = instances.filter((inst) => {
+        const roots = instanceRoots(inst);
+        return candidates.length
+          ? candidates.some((candidate) => roots.some((root) => pathBelongsToRoot(candidate, root, cwd)))
+          : roots.some((root) => cwdRelatesToRoot(cwd, root));
+      });
       if (targets.length) {
         await Promise.all(targets.map((inst) => postEvent(inst.port, agent, raw)));
       }
     }
   }
 
-  // Antigravity hooks expect a valid JSON object on stdout.
   if (agent === 'antigravity' || agent === 'agy' || (payload && typeof payload.hookEventName === 'string')) {
     process.stdout.write('{}\n');
   }

@@ -2,7 +2,7 @@ import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
-export const HOOK_DIR = path.join(homedir(), '.obsidian-duet-live');
+export const HOOK_DIR = path.join(homedir(), '.obsidian-ghostwriter');
 export const HOOK_SCRIPT_PATH = path.join(HOOK_DIR, 'agent-hook.mjs');
 export const HOOK_MARKER = 'agent-hook.mjs';
 
@@ -19,25 +19,23 @@ export interface HookInstallReport {
 
 export type HookHarness = 'antigravity' | 'claude' | 'codex';
 
-const AGY_PRE_MATCHER = 'edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content';
 const AGY_POST_MATCHER = 'edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command';
 const CLAUDE_MATCHER = 'Edit|Write|MultiEdit|NotebookEdit|Bash';
 const CODEX_MATCHER = 'apply_patch|Edit|Write|edit_file|write_file|Bash|shell|shell_command';
 
 /**
- * Self-contained zero-dependency Node ESM hook script installed to `~/.obsidian-duet-live/agent-hook.mjs`.
- * Reads stdin JSON from Antigravity (`agy`), Claude Code, or Codex, matches open Obsidian vaults from
- * `~/.obsidian-duet-live/instances.json`, and forwards events to `127.0.0.1:<port>/event` with a tight timeout.
+ * Self-contained zero-dependency Node ESM hook script installed to `~/.obsidian-ghostwriter/agent-hook.mjs`.
+ * Matches both direct vault paths and symlink-mirrored roots from `~/.obsidian-ghostwriter/instances.json`.
  */
 export function buildHookScriptSource(): string {
   return `#!/usr/bin/env node
-// Obsidian Duet Live — observer hook for Antigravity (agy), Claude Code, and Codex.
+// Obsidian Ghostwriter — observer hook for Antigravity (agy), Claude Code, and Codex.
 // Never blocks or errors if Obsidian is closed; strictly talks to 127.0.0.1.
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
-const REGISTRY_FILE = path.join(homedir(), '.obsidian-duet-live', 'instances.json');
+const REGISTRY_FILE = path.join(homedir(), '.obsidian-ghostwriter', 'instances.json');
 const TIMEOUT_MS = 280;
 
 function parseArgs(argv) {
@@ -101,8 +99,8 @@ function extractCandidatePaths(payload) {
   return paths;
 }
 
-function pathBelongsToVault(targetPath, vaultPath, cwd) {
-  const root = path.resolve(vaultPath);
+function pathBelongsToRoot(targetPath, rootPath, cwd) {
+  const root = path.resolve(rootPath);
   const resolved = path.isAbsolute(targetPath)
     ? path.resolve(targetPath)
     : cwd
@@ -112,15 +110,25 @@ function pathBelongsToVault(targetPath, vaultPath, cwd) {
   return resolved === root || (Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
-function cwdRelatesToVault(cwd, vaultPath) {
+function cwdRelatesToRoot(cwd, rootPath) {
   if (!cwd) return true;
-  const root = path.resolve(vaultPath);
+  const root = path.resolve(rootPath);
   const resolved = path.resolve(cwd);
   if (resolved === root) return true;
   const relA = path.relative(root, resolved);
   if (relA && !relA.startsWith('..') && !path.isAbsolute(relA)) return true;
   const relB = path.relative(resolved, root);
   return Boolean(relB && !relB.startsWith('..') && !path.isAbsolute(relB));
+}
+
+function instanceRoots(inst) {
+  const roots = [inst.vaultPath];
+  if (Array.isArray(inst.mirrorRoots)) {
+    for (const r of inst.mirrorRoots) {
+      if (typeof r === 'string' && r.trim()) roots.push(r);
+    }
+  }
+  return roots;
 }
 
 async function loadInstances() {
@@ -169,18 +177,19 @@ async function main() {
         (Array.isArray(payload.workspacePaths) && typeof payload.workspacePaths[0] === 'string' ? payload.workspacePaths[0] : '') ||
         process.cwd();
       const candidates = extractCandidatePaths(payload);
-      const targets = instances.filter((inst) =>
-        candidates.length
-          ? candidates.some((candidate) => pathBelongsToVault(candidate, inst.vaultPath, cwd))
-          : cwdRelatesToVault(cwd, inst.vaultPath),
-      );
+      const targets = instances.filter((inst) => {
+        const roots = instanceRoots(inst);
+        return candidates.length
+          ? candidates.some((candidate) => roots.some((root) => pathBelongsToRoot(candidate, root, cwd)))
+          : roots.some((root) => cwdRelatesToRoot(cwd, root));
+      });
       if (targets.length) {
         await Promise.all(targets.map((inst) => postEvent(inst.port, agent, raw)));
       }
     }
   }
 
-  // Antigravity hooks expect a valid JSON object on stdout.
+  // Antigravity PostToolUse and Stop hooks expect a valid JSON object on stdout.
   if (agent === 'antigravity' || agent === 'agy' || (payload && typeof payload.hookEventName === 'string')) {
     process.stdout.write('{}\\n');
   }
@@ -192,19 +201,19 @@ main().catch(() => {
 `;
 }
 
-/** Non-destructively merges the Duet Live hook entry into an Antigravity `hooks.json` object. */
+/**
+ * Non-destructively merges the Ghostwriter observer hook into Antigravity `hooks.json`.
+ * Uses `PostToolUse` and `Stop` only (never `PreToolUse`, which requires an explicit permission
+ * `decision` in Antigravity and would either block or override user approvals).
+ */
 export function mergeAntigravityHooks(existing: Record<string, unknown>, scriptPath: string): Record<string, unknown> {
+  const copy = { ...existing };
+  delete copy['obsidian-duet-live'];
   const cmd = `node ${quoteForShell(scriptPath)} --agent antigravity`;
   return {
-    ...existing,
-    'obsidian-duet-live': {
+    ...copy,
+    'obsidian-ghostwriter': {
       enabled: true,
-      PreToolUse: [
-        {
-          matcher: AGY_PRE_MATCHER,
-          hooks: [{ type: 'command', command: cmd, timeout: 3 }],
-        },
-      ],
       PostToolUse: [
         {
           matcher: AGY_POST_MATCHER,
@@ -218,11 +227,12 @@ export function mergeAntigravityHooks(existing: Record<string, unknown>, scriptP
 
 export function removeAntigravityHooks(existing: Record<string, unknown>): Record<string, unknown> {
   const copy = { ...existing };
+  delete copy['obsidian-ghostwriter'];
   delete copy['obsidian-duet-live'];
   return copy;
 }
 
-/** Non-destructively merges Duet Live hooks into Claude Code `settings.json` or Codex `hooks.json`. */
+/** Non-destructively merges Ghostwriter hooks into Claude Code `settings.json` or Codex `hooks.json`. */
 export function mergeStandardHooks(
   existing: Record<string, unknown>,
   harness: 'claude' | 'codex',
@@ -264,13 +274,12 @@ export function removeStandardHooks(existing: Record<string, unknown>): Record<s
   };
 }
 
-/** Installs `agent-hook.mjs` and merges hooks for selected harnesses (`antigravity`, `claude`, `codex`). */
 export async function installAgentHooks(
   harnesses: HookHarness[] = ['antigravity', 'claude', 'codex'],
   options: HookTargetPaths & { dryRun?: boolean } = {},
 ): Promise<HookInstallReport> {
   const home = options.homeDir ?? homedir();
-  const scriptPath = options.hookScriptPath ?? path.join(home, '.obsidian-duet-live', 'agent-hook.mjs');
+  const scriptPath = options.hookScriptPath ?? path.join(home, '.obsidian-ghostwriter', 'agent-hook.mjs');
   const updated: string[] = [];
   const skipped: string[] = [];
 
@@ -298,13 +307,12 @@ export async function installAgentHooks(
   return { scriptPath, updated, skipped };
 }
 
-/** Removes Duet Live hook entries cleanly without disturbing other user hooks. */
 export async function uninstallAgentHooks(
   harnesses: HookHarness[] = ['antigravity', 'claude', 'codex'],
   options: HookTargetPaths & { dryRun?: boolean } = {},
 ): Promise<HookInstallReport> {
   const home = options.homeDir ?? homedir();
-  const scriptPath = options.hookScriptPath ?? path.join(home, '.obsidian-duet-live', 'agent-hook.mjs');
+  const scriptPath = options.hookScriptPath ?? path.join(home, '.obsidian-ghostwriter', 'agent-hook.mjs');
   const updated: string[] = [];
   const skipped: string[] = [];
 
@@ -358,7 +366,13 @@ function removeMatchingGroups(groups: unknown[]): unknown[] {
     if (typeof rec.command === 'string' && rec.command.includes(HOOK_MARKER)) continue;
     if (Array.isArray(rec.hooks)) {
       const remaining = rec.hooks.filter(
-        (hook) => !(hook && typeof hook === 'object' && typeof (hook as Record<string, unknown>).command === 'string' && ((hook as Record<string, unknown>).command as string).includes(HOOK_MARKER)),
+        (hook) =>
+          !(
+            hook &&
+            typeof hook === 'object' &&
+            typeof (hook as Record<string, unknown>).command === 'string' &&
+            ((hook as Record<string, unknown>).command as string).includes(HOOK_MARKER)
+          ),
       );
       if (remaining.length === 0) continue;
       result.push({ ...rec, hooks: remaining });

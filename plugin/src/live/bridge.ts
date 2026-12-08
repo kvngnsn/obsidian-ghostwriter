@@ -6,6 +6,7 @@ import type * as Y from 'yjs';
 import type { LiveActivityTracker } from './activity.ts';
 import { hunksFromOps, locatePreviewRange } from './diff-state.ts';
 import type { LiveEditOverlay } from './editor-overlay.ts';
+import type { VaultMirrorIndex } from './mirror.ts';
 import {
   type AgentColorOverrides,
   extractHookEvents,
@@ -23,6 +24,7 @@ export interface ExternalBridgeOptions {
   animate: () => boolean;
   watchUnhookedEdits: () => boolean;
   colors: () => AgentColorOverrides;
+  mirror?: VaultMirrorIndex;
 }
 
 const CARET_LINGER_MS = 2_800;
@@ -113,13 +115,8 @@ interface ShellSessionHint {
 }
 
 /**
- * Connects external terminal/IDE agents (Antigravity `agy`, Claude Code, Codex) AND Duet's own
- * built-in agents into one unified live presence pipeline:
- * - Localhost bridge server receives PreToolUse / PostToolUse / Stop events
- * - Plugs external agents into Yami's `CollabHub` as `DiskWriter`s so edits merge via CRDT,
- *   animate live with Google Docs-style colored carets, and enter Duet's contribution ledger
- * - Feeds `LiveEditOverlay` (persistent inline diffs + deleted text ghosts) and `SidebarHighlighter`
- * - Zero-config fallback detects unhooked external disk writes with zero false positives on user saves
+ * Connects external terminal/IDE agents (Antigravity `agy`, Claude Code, Codex) AND built-in
+ * agents into one unified live presence pipeline across both direct vaults and symlink-mirror vaults.
  */
 export class ExternalAgentBridge implements HubObserver {
   private readonly server: LiveBridgeServer;
@@ -142,6 +139,7 @@ export class ExternalAgentBridge implements HubObserver {
     this.vaultPath = vaultRoot(this.app);
     this.server = new LiveBridgeServer({
       vaultPath: this.vaultPath,
+      getMirrorRoots: () => this.options.mirror?.mirrorRoots ?? [],
       onEvent: (payload, hintAgent) => this.handleIncoming(payload, hintAgent),
       getSummary: () => {
         const items = this.activity.all();
@@ -195,7 +193,7 @@ export class ExternalAgentBridge implements HubObserver {
     );
 
     if (this.options.enabled()) {
-      void this.startServer();
+      void this.startWithMirror();
     }
   }
 
@@ -206,8 +204,14 @@ export class ExternalAgentBridge implements HubObserver {
     }
     const desired = this.options.port();
     if (!this.server.listening || (desired !== 0 && this.runningPort !== desired)) {
-      await this.startServer();
+      await this.startWithMirror();
     }
+  }
+
+  async refreshMirrorIndex(): Promise<void> {
+    if (!this.options.mirror) return;
+    await this.options.mirror.refresh();
+    await this.server.refreshRegistration();
   }
 
   async destroy(): Promise<void> {
@@ -220,17 +224,14 @@ export class ExternalAgentBridge implements HubObserver {
     await this.stopServer();
   }
 
-  /** Called by `LiveEditOverlay` when a markdown view loads a note. */
   recordDocOpened(notePath: string, docText: string): void {
     this.snapshots.set(notePath, normalizeNewlines(docText));
   }
 
-  /** Called by `LiveEditOverlay` when the user types in an editor, preventing save false positives. */
   recordUserDocChange(notePath: string, docText: string): void {
     this.snapshots.set(notePath, normalizeNewlines(docText));
   }
 
-  /** Opens the most recently active agent file and scrolls straight to its latest edit. */
   async jumpToActiveEdit(): Promise<boolean> {
     const items = this.activity.all();
     const target = items[0];
@@ -255,7 +256,7 @@ export class ExternalAgentBridge implements HubObserver {
     this.activity.clear(true);
   }
 
-  // --- HubObserver (receives BOTH external writers AND Duet's own @claude / @codex agents) ---
+  // --- HubObserver ---
 
   shared(note: SharedNote): () => void {
     let text = note.content;
@@ -332,6 +333,26 @@ export class ExternalAgentBridge implements HubObserver {
     return { matched: matchedAny, paths: [...matchedPaths] };
   }
 
+  private async resolvePathsForEvent(event: LiveEventPayload, autoLink: boolean): Promise<string[]> {
+    const rawPaths = [
+      ...(event.filePath ? [event.filePath] : []),
+      ...(event.filePaths ?? []),
+    ];
+    const resolved = new Set<string>();
+    for (const raw of rawPaths) {
+      const direct = resolveVaultPath(raw, this.vaultPath, event.cwd, this.app.vault.configDir);
+      if (direct) {
+        resolved.add(direct);
+        continue;
+      }
+      if (this.options.mirror) {
+        const mirrored = await this.options.mirror.resolveExternalPath(raw, event.cwd, { autoLink });
+        if (mirrored) resolved.add(mirrored);
+      }
+    }
+    return [...resolved];
+  }
+
   private async processEvent(event: LiveEventPayload): Promise<{ matched: boolean; paths: string[] }> {
     const agent = normalizeAgent(event.agent, this.options.colors(), {
       name: event.agentName,
@@ -351,17 +372,7 @@ export class ExternalAgentBridge implements HubObserver {
       return { matched: true, paths: [] };
     }
 
-    const rawPaths = [
-      ...(event.filePath ? [event.filePath] : []),
-      ...(event.filePaths ?? []),
-    ];
-    const resolvedPaths = [
-      ...new Set(
-        rawPaths
-          .map((raw) => resolveVaultPath(raw, this.vaultPath, event.cwd, this.app.vault.configDir))
-          .filter((p): p is string => Boolean(p)),
-      ),
-    ];
+    const resolvedPaths = await this.resolvePathsForEvent(event, event.event === 'edit_end');
 
     // Workspace-level command event (e.g. Bash / run_command with no explicit file path).
     if (!resolvedPaths.length) {
@@ -386,7 +397,6 @@ export class ExternalAgentBridge implements HubObserver {
         writer.stopWriter = this.hub.addWriter(writer);
       }
 
-      // Acquire SharedNote BEFORE the agent writes to disk so Yami merges and animates the edit.
       const mdPaths = resolvedPaths.filter((p) => p.endsWith('.md'));
       if (mdPaths.length) {
         await this.hub.prepare(writer, mdPaths);
@@ -423,15 +433,35 @@ export class ExternalAgentBridge implements HubObserver {
     if (event.event === 'edit_end') {
       const writer = this.writers.get(sessionKey);
       for (const relPath of resolvedPaths) {
+        const hadActiveCall = this.activity.get(relPath)?.phase === 'editing';
         const note = this.hub.get(relPath);
         if (note) {
-          // Immediately trigger disk merge instead of waiting on FSEvents debounce.
           await note.checkDisk();
           writer?.scheduleHideCursor(note);
+          this.activity.finishEdit(relPath, agent, {
+            callId: event.callId,
+            sessionId: event.sessionId,
+          });
         } else if (relPath.endsWith('.md')) {
-          // Handle newly created or unshared markdown file right away.
           const file = this.app.vault.getFileByPath(relPath);
-          if (file) await this.handleExternalMarkdownFile(file, agent);
+          if (file) {
+            await this.handleExternalMarkdownFile(file, agent);
+            if (hadActiveCall) {
+              this.activity.finishEdit(relPath, agent, {
+                callId: event.callId,
+                sessionId: event.sessionId,
+              });
+            }
+          } else {
+            // Newly auto-linked file not yet indexed by Obsidian: pulse sidebar immediately.
+            this.activity.recordEdit(relPath, agent, { status: 'Edited' });
+          }
+        } else {
+          if (hadActiveCall) {
+            this.activity.finishEdit(relPath, agent, { callId: event.callId, sessionId: event.sessionId });
+          } else {
+            this.activity.recordEdit(relPath, agent, { status: 'Edited' });
+          }
         }
 
         if (writer) {
@@ -443,15 +473,9 @@ export class ExternalAgentBridge implements HubObserver {
             }
           }
         }
-        this.activity.finishEdit(relPath, agent, {
-          callId: event.callId,
-          sessionId: event.sessionId,
-        });
       }
 
       if (writer && writer.activeCalls.size === 0) {
-        // Detach from hub.writers immediately so unrelated disk writes are not attributed to this agent,
-        // while letting the peer's Google Docs caret linger briefly before full disposal.
         writer.detachFromHub();
         this.scheduleWriterRelease(sessionKey, writer, WRITER_RELEASE_MS);
       }
@@ -461,12 +485,11 @@ export class ExternalAgentBridge implements HubObserver {
     return { matched: false, paths: [] };
   }
 
-  // --- Fallback watcher for unhooked / shell-script external disk edits ---
+  // --- Fallback watcher ---
 
   private async onVaultModify(file: TFile): Promise<void> {
     if (!this.options.enabled() || !this.options.watchUnhookedEdits()) return;
     if (isIgnoredVaultPath(file.path, this.app.vault.configDir)) return;
-    // Shared notes are already handled by CollabHub + HubObserver.changed.
     if (this.hub.get(file.path)) return;
 
     const shellAgent = this.recentShellAgent();
@@ -480,7 +503,6 @@ export class ExternalAgentBridge implements HubObserver {
 
   private async onVaultCreate(file: TFile): Promise<void> {
     if (!this.options.enabled() || !this.options.watchUnhookedEdits()) return;
-    // Ignore Obsidian's initial vault-indexing burst right on startup.
     if (Date.now() - this.readyAt < 2_500) return;
     if (isIgnoredVaultPath(file.path, this.app.vault.configDir)) return;
     if (this.hub.get(file.path)) return;
@@ -489,7 +511,6 @@ export class ExternalAgentBridge implements HubObserver {
     if (file.extension === 'md') {
       const diskText = normalizeNewlines(await this.app.vault.adapter.read(file.path).catch(() => ''));
       this.snapshots.set(file.path, diskText);
-      // Skip empty notes (e.g. clicking "New note" in Obsidian) unless an external shell agent is active.
       if (!diskText && !shellAgent) return;
       const agent = shellAgent ?? normalizeAgent('external', this.options.colors());
       this.activity.recordEdit(file.path, agent, { addedChars: diskText.length, removedChars: 0, lastOffset: 0, status: 'Created' });
@@ -510,17 +531,25 @@ export class ExternalAgentBridge implements HubObserver {
     const prevText = this.snapshots.get(file.path);
 
     if (prevText === undefined) {
-      // Closed file never opened in this session: record snapshot and highlight if changed externally.
       this.snapshots.set(file.path, diskText);
       const openText = this.overlay.openEditorText(file.path);
-      if (openText !== undefined && normalizeNewlines(openText) === diskText) return;
+      if (openText !== undefined && normalizeNewlines(openText) === diskText) {
+        if (explicitAgent) {
+          this.activity.recordEdit(file.path, explicitAgent, { addedChars: diskText.length, lastOffset: 0, status: 'Edited' });
+        }
+        return;
+      }
       const agent = explicitAgent ?? normalizeAgent('external', this.options.colors());
       this.activity.recordEdit(file.path, agent, { addedChars: diskText.length, lastOffset: 0, status: 'Edited' });
       return;
     }
 
     if (prevText === diskText) {
-      // Matches last known user edit / handled merge -> Obsidian's own auto-save, NOT an external edit.
+      // If FSEvents fired just before PostToolUse (e.g. Antigravity), upgrade attribution to the named agent.
+      if (explicitAgent) {
+        this.overlay.reattributeRecent(file.path, explicitAgent);
+        this.activity.recordEdit(file.path, explicitAgent, { status: 'Edited' });
+      }
       return;
     }
 
@@ -528,7 +557,6 @@ export class ExternalAgentBridge implements HubObserver {
     this.snapshots.set(file.path, diskText);
     if (!ops.length) return;
 
-    // Sync any open editor immediately (even when Obsidian is unfocused) before highlighting hunks.
     this.overlay.applyExternalText(file.path, ops, prevText);
 
     const agent = explicitAgent ?? normalizeAgent('external', this.options.colors());
@@ -586,22 +614,29 @@ export class ExternalAgentBridge implements HubObserver {
   }
 
   private isPathRelatedToVault(candidate: string): boolean {
-    const root = path.resolve(this.vaultPath);
+    const roots = [this.vaultPath, ...(this.options.mirror?.mirrorRoots ?? [])];
     const resolved = path.resolve(candidate);
-    if (resolved === root) return true;
-    const relFromRoot = path.relative(root, resolved);
-    if (relFromRoot && !relFromRoot.startsWith('..') && !path.isAbsolute(relFromRoot)) return true;
-    const relFromCandidate = path.relative(resolved, root);
-    return Boolean(relFromCandidate && !relFromCandidate.startsWith('..') && !path.isAbsolute(relFromCandidate));
+    for (const root of roots) {
+      const r = path.resolve(root);
+      if (resolved === r) return true;
+      const relFromRoot = path.relative(r, resolved);
+      if (relFromRoot && !relFromRoot.startsWith('..') && !path.isAbsolute(relFromRoot)) return true;
+      const relFromCandidate = path.relative(resolved, r);
+      if (relFromCandidate && !relFromCandidate.startsWith('..') && !path.isAbsolute(relFromCandidate)) return true;
+    }
+    return false;
   }
 
-  private async startServer(): Promise<void> {
+  private async startWithMirror(): Promise<void> {
+    if (this.options.mirror) {
+      await this.options.mirror.refresh().catch(() => undefined);
+    }
     const desired = this.options.port();
     try {
       await this.server.start(desired);
       this.runningPort = desired;
     } catch (error) {
-      console.error('Duet Live: failed to start local bridge server', error);
+      console.error('Obsidian Ghostwriter: failed to start local bridge server', error);
     }
   }
 

@@ -39,19 +39,27 @@ describe('hook-installer', () => {
     expect(cleaned.model).toBe('opus');
   });
 
-  it('merges and uninstalls Antigravity hooks without disturbing sibling named hooks', () => {
-    const existing = { 'my-linter': { PostToolUse: [{ matcher: 'run_command', hooks: [] }] } };
+  it('merges and uninstalls Antigravity hooks without PreToolUse and removes legacy key', () => {
+    const existing = {
+      'my-linter': { PostToolUse: [{ matcher: 'run_command', hooks: [] }] },
+      'obsidian-duet-live': { enabled: true },
+    };
     const merged = mergeAntigravityHooks(existing, '/tmp/agent-hook.mjs');
     expect(merged['my-linter']).toEqual(existing['my-linter']);
-    expect(merged['obsidian-duet-live']).toBeDefined();
+    expect(merged['obsidian-duet-live']).toBeUndefined();
+    const gw = merged['obsidian-ghostwriter'] as Record<string, unknown>;
+    expect(gw).toBeDefined();
+    expect(gw.PreToolUse).toBeUndefined();
+    expect(gw.PostToolUse).toBeDefined();
+    expect(gw.Stop).toBeDefined();
 
     const cleaned = removeAntigravityHooks(merged);
     expect(cleaned['my-linter']).toEqual(existing['my-linter']);
-    expect(cleaned['obsidian-duet-live']).toBeUndefined();
+    expect(cleaned['obsidian-ghostwriter']).toBeUndefined();
   });
 
   it('writes script and all 3 config files cleanly in an isolated temp HOME', async () => {
-    const home = await mkdtemp(path.join(tmpdir(), 'duet-live-hooks-'));
+    const home = await mkdtemp(path.join(tmpdir(), 'ghostwriter-hooks-'));
     try {
       await mkdir(path.join(home, '.claude'), { recursive: true });
       await writeFile(path.join(home, '.claude', 'settings.json'), JSON.stringify({ theme: 'dark' }), 'utf8');
@@ -60,10 +68,11 @@ describe('hook-installer', () => {
       expect(report.updated).toHaveLength(3);
 
       const script = await readFile(report.scriptPath, 'utf8');
-      expect(script).toContain('instances.json');
+      expect(script).toContain('mirrorRoots');
 
       const agy = JSON.parse(await readFile(path.join(home, '.gemini', 'config', 'hooks.json'), 'utf8')) as Record<string, unknown>;
-      expect(agy['obsidian-duet-live']).toBeDefined();
+      expect(agy['obsidian-ghostwriter']).toBeDefined();
+      expect((agy['obsidian-ghostwriter'] as Record<string, unknown>).PreToolUse).toBeUndefined();
 
       const claude = JSON.parse(await readFile(path.join(home, '.claude', 'settings.json'), 'utf8')) as Record<string, unknown>;
       expect(claude.theme).toBe('dark');
@@ -74,7 +83,7 @@ describe('hook-installer', () => {
 
       await uninstallAgentHooks(['antigravity', 'claude', 'codex'], { homeDir: home });
       const agyAfter = JSON.parse(await readFile(path.join(home, '.gemini', 'config', 'hooks.json'), 'utf8')) as Record<string, unknown>;
-      expect(agyAfter['obsidian-duet-live']).toBeUndefined();
+      expect(agyAfter['obsidian-ghostwriter']).toBeUndefined();
     } finally {
       await rm(home, { recursive: true, force: true });
     }

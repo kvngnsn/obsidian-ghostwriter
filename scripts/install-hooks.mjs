@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Installs or uninstalls Obsidian Duet Live hooks for Antigravity (agy), Claude Code, and Codex.
+// Installs or uninstalls Obsidian Ghostwriter hooks for Antigravity (agy), Claude Code, and Codex.
 // Usage:
 //   node scripts/install-hooks.mjs
 //   node scripts/install-hooks.mjs --agent antigravity,claude,codex
@@ -15,7 +15,6 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SOURCE_SCRIPT = path.join(ROOT, 'scripts', 'agent-hook.mjs');
 const HOOK_MARKER = 'agent-hook.mjs';
 
-const AGY_PRE_MATCHER = 'edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content';
 const AGY_POST_MATCHER = 'edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command';
 const CLAUDE_MATCHER = 'Edit|Write|MultiEdit|NotebookEdit|Bash';
 const CODEX_MATCHER = 'apply_patch|Edit|Write|edit_file|write_file|Bash|shell|shell_command';
@@ -30,7 +29,7 @@ const { values } = parseArgs({
 });
 
 const home = values.home ? path.resolve(values.home) : homedir();
-const scriptPath = path.join(home, '.obsidian-duet-live', 'agent-hook.mjs');
+const scriptPath = path.join(home, '.obsidian-ghostwriter', 'agent-hook.mjs');
 const dryRun = Boolean(values['dry-run']);
 
 const ALIASES = {
@@ -116,6 +115,7 @@ for (const harness of targets) {
   if (values.uninstall) {
     if (harness === 'antigravity') {
       next = { ...existing };
+      delete next['obsidian-ghostwriter'];
       delete next['obsidian-duet-live'];
     } else {
       const hooks = { ...asObj(existing.hooks) };
@@ -130,11 +130,12 @@ for (const harness of targets) {
     }
   } else if (harness === 'antigravity') {
     const cmd = `node ${quote(scriptPath)} --agent antigravity`;
+    const copy = { ...existing };
+    delete copy['obsidian-duet-live'];
     next = {
-      ...existing,
-      'obsidian-duet-live': {
+      ...copy,
+      'obsidian-ghostwriter': {
         enabled: true,
-        PreToolUse: [{ matcher: AGY_PRE_MATCHER, hooks: [{ type: 'command', command: cmd, timeout: 3 }] }],
         PostToolUse: [{ matcher: AGY_POST_MATCHER, hooks: [{ type: 'command', command: cmd, timeout: 3 }] }],
         Stop: [{ type: 'command', command: cmd, timeout: 3 }],
       },

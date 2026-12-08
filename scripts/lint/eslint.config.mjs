@@ -13,7 +13,7 @@ export default defineConfig([
       'obsidianmd/ui/sentence-case': [
         'warn',
         {
-          brands: [...DEFAULT_BRANDS.filter((brand) => brand !== 'Cursor'), 'Antigravity', 'Claude Code', 'Codex', 'Duet Live'],
+          brands: [...DEFAULT_BRANDS.filter((brand) => brand !== 'Cursor'), 'Antigravity', 'Claude Code', 'Codex', 'Obsidian Ghostwriter', 'GitHub'],
           ignoreWords: ['Enter', 'MCP', 'agy'],
           ignoreRegex: ['[A-Z][A-Z_]+='],
         },

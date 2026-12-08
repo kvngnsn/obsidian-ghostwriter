@@ -27,6 +27,7 @@ const FALLBACK_CARET_MS = 4_500;
 const TICK_MS = 1_000;
 
 const pushHunksEffect = StateEffect.define<{ hunks: LiveHunk[]; caret?: { pos: number; agent: LiveAgentMeta; status?: string } }>();
+const reattributeEffect = StateEffect.define<{ agent: LiveAgentMeta; since: number }>();
 const clearHunksEffect = StateEffect.define<void>();
 const tickEffect = StateEffect.define<{ now: number; showDeleted: boolean; highlightMs: number }>();
 
@@ -230,6 +231,15 @@ const overlayStateField = StateField.define<OverlayState>({
         }
         now = currentNow;
         changed = true;
+      } else if (effect.is(reattributeEffect)) {
+        const { agent, since } = effect.value;
+        hunks = hunks.map((hunk) =>
+          hunk.agent.id === 'external' && hunk.at >= since ? { ...hunk, agent } : hunk,
+        );
+        if (caret && caret.agent.id === 'external' && caret.at >= since) {
+          caret = { ...caret, agent };
+        }
+        changed = true;
       } else if (effect.is(clearHunksEffect)) {
         hunks = [];
         caret = undefined;
@@ -304,6 +314,25 @@ export class LiveEditOverlay {
         if (view.path === path) {
           view.push(hunks, caret);
         }
+      }
+    });
+  }
+
+  /** Upgrades recent generic `external` highlights to a named agent when PostToolUse arrives after FSEvents. */
+  reattributeRecent(path: string, agent: LiveAgentMeta, windowMs = 5_000): void {
+    const since = Date.now() - windowMs;
+    const buffered = this.recentByPath.get(path);
+    if (buffered) {
+      buffered.hunks = buffered.hunks.map((hunk) =>
+        hunk.agent.id === 'external' && hunk.at >= since ? { ...hunk, agent } : hunk,
+      );
+      if (buffered.caret && buffered.caret.agent.id === 'external') {
+        buffered.caret = { ...buffered.caret, agent };
+      }
+    }
+    queueMicrotask(() => {
+      for (const view of this.views) {
+        if (view.path === path) view.reattribute(agent, since);
       }
     });
   }
@@ -470,6 +499,12 @@ class LiveOverlayView {
       ],
     });
     this.scheduleTick();
+    this.updateBanner();
+  }
+
+  reattribute(agent: LiveAgentMeta, since: number): void {
+    if (!this.view.dom.isConnected) return;
+    this.view.dispatch({ effects: reattributeEffect.of({ agent, since }) });
     this.updateBanner();
   }
 

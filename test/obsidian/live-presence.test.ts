@@ -19,18 +19,19 @@ function runHookScript(agent: string, stdinPayload: unknown): Promise<{ stdout: 
   });
 }
 
-describe('Duet Live external agent presence in Obsidian', { timeout: 120_000 }, () => {
+describe('Obsidian Ghostwriter live presence and GitHub folder badges', { timeout: 120_000 }, () => {
   let obsidian: ObsidianInstance;
   let bridgePort: number;
 
   beforeAll(async () => {
     obsidian = await launchObsidian();
     await obsidian.page.setViewportSize({ width: 1280, height: 820 });
-    // Wait for the local HTTP bridge server to start listening.
-    bridgePort = await obsidian.page.waitForFunction(() => {
-      const plugin = (window as any).app?.plugins?.plugins?.['duet-live'];
-      return plugin?.bridge?.port ?? 0;
-    }, undefined, { timeout: 15_000 }).then((handle) => handle.jsonValue() as Promise<number>);
+    bridgePort = await obsidian.page
+      .waitForFunction(() => {
+        const plugin = (window as any).app?.plugins?.plugins?.['obsidian-ghostwriter'];
+        return plugin?.bridge?.port ?? 0;
+      }, undefined, { timeout: 15_000 })
+      .then((handle) => handle.jsonValue() as Promise<number>);
   });
 
   afterAll(async () => {
@@ -61,16 +62,29 @@ describe('Duet Live external agent presence in Obsidian', { timeout: 120_000 }, 
     expect(res.status).toBe(200);
     const body = (await res.json()) as Record<string, unknown>;
     expect(body.ok).toBe(true);
-    expect(body.plugin).toBe('duet-live');
+    expect(body.plugin).toBe('obsidian-ghostwriter');
     expect(body.port).toBe(bridgePort);
   });
 
-  it('shows Google Docs live caret, inline diffs, deleted chip, and multi-agent sidebar highlights', async () => {
+  it('shows GitHub repo icon badge on published folders and live Google Docs edits + sidebar highlights', async () => {
+    // Turn Meetings into a simulated GitHub-published repo folder inside the test vault.
+    await mkdir(path.join(obsidian.vault, 'Meetings', '.git'), { recursive: true });
+    await writeFile(
+      path.join(obsidian.vault, 'Meetings', '.git', 'config'),
+      '[remote "origin"]\n  url = https://github.com/kvngnsn/meetings-demo.git\n',
+      'utf8',
+    );
+    await obsidian.page.evaluate(() => {
+      (window as any).app.plugins.plugins['obsidian-ghostwriter'].sidebarHighlighter.refresh();
+    });
+    await obsidian.page.waitForSelector('.nav-folder-title[data-path="Meetings"] .ghostwriter-gh-badge[data-repo="kvngnsn/meetings-demo"]', {
+      timeout: 8_000,
+    });
+
     const welcomePath = path.join(obsidian.vault, 'Welcome.md');
     const original = await readFile(welcomePath, 'utf8');
     await openNote('Welcome.md');
 
-    // Ensure the Meetings folder is expanded in File Explorer so nested files are also visible.
     await obsidian.page.evaluate(() => {
       const folder = document.querySelector<HTMLElement>('.nav-folder-title[data-path="Meetings"]');
       if (folder?.parentElement?.classList.contains('is-collapsed')) folder.click();
@@ -78,24 +92,18 @@ describe('Duet Live external agent presence in Obsidian', { timeout: 120_000 }, 
 
     const firstSentence = original.split('\n').find((line) => line.trim() && !line.startsWith('#')) ?? original.slice(0, 40);
 
-    // 1. Antigravity PreToolUse arrives BEFORE the edit hits disk.
+    // 1. Direct edit_start (Claude/Codex/protocol) -> Google Docs live caret + sidebar pulse.
     const preRes = await postEvent({
-      hookEventName: 'PreToolUse',
-      conversationId: 'agy-demo-1',
-      cwd: obsidian.vault,
-      toolCall: {
-        id: 'tc-agy-1',
-        name: 'edit_file',
-        args: {
-          Path: welcomePath,
-          Target: firstSentence,
-          Replacement: 'Live co-editing active: Antigravity, Claude Code, and Codex stream edits right into your vault.',
-        },
-      },
+      event: 'edit_start',
+      agent: 'antigravity',
+      sessionId: 'agy-demo-1',
+      callId: 'tc-agy-1',
+      filePath: welcomePath,
+      preview: { target: firstSentence },
+      status: 'Editing…',
     });
     expect(preRes.matched).toBe(true);
 
-    // Sidebar immediately glows in Antigravity color with pulsing `agy` badge, AND Google Docs caret appears.
     await obsidian.page.waitForSelector('.nav-file-title[data-path="Welcome.md"].duet-live-file.is-editing', { timeout: 8_000 });
     await obsidian.page.waitForSelector('.yami-caret-flag', { timeout: 8_000 });
     expect(await obsidian.page.textContent('.nav-file-title[data-path="Welcome.md"] .duet-live-badge-label')).toBe('agy');
@@ -135,14 +143,13 @@ describe('Duet Live external agent presence in Obsidian', { timeout: 120_000 }, 
     await obsidian.page.waitForSelector('.nav-file-title[data-path="Meetings/2026-10-02 Standup.md"].duet-live-file.is-editing', { timeout: 8_000 });
     await obsidian.page.waitForSelector('.nav-file-title[data-path="Reading list.md"].duet-live-file.is-editing', { timeout: 8_000 });
 
-    // 2. Write the Antigravity edit to disk and fire PostToolUse.
+    // 2. Write edit to disk and fire PostToolUse.
     const updated = original.replace(
       firstSentence,
       'Live co-editing active: Antigravity, Claude Code, and Codex stream edits right into your vault.',
     );
     await writeFile(welcomePath, updated, 'utf8');
 
-    // Trigger checkDisk immediately via PostToolUse (while keeping Claude + Codex active in sidebar for the screenshot!).
     await postEvent({
       hookEventName: 'PostToolUse',
       conversationId: 'agy-demo-1',
@@ -154,7 +161,6 @@ describe('Duet Live external agent presence in Obsidian', { timeout: 120_000 }, 
       },
     });
 
-    // Wait for the merged text, inline added highlight, deleted strikethrough chip, and left line bar.
     await obsidian.waitForNote('Welcome.md', (text) => text.includes('Live co-editing active: Antigravity'), 15_000);
     await obsidian.page.waitForSelector('.duet-live-added', { timeout: 10_000 });
     await obsidian.page.waitForSelector('.duet-live-deleted', { timeout: 10_000 });
@@ -162,56 +168,49 @@ describe('Duet Live external agent presence in Obsidian', { timeout: 120_000 }, 
     await obsidian.page.waitForSelector('.duet-live-banner.is-shown', { timeout: 10_000 });
     await obsidian.page.waitForSelector('.duet-live-status.is-shown', { timeout: 10_000 });
 
-    // Capture a crisp screenshot of the live UI (caret + inline diff + deleted ghost + multi-agent sidebar)!
     if (process.env.CAPTURE_LIVE_SCREENSHOT) {
       await mkdir(path.dirname(process.env.CAPTURE_LIVE_SCREENSHOT), { recursive: true });
-      // Wait a tiny beat so the animated typing completes while the caret & diff highlights are still visible.
       await obsidian.page.waitForTimeout(350);
       await obsidian.page.screenshot({ path: process.env.CAPTURE_LIVE_SCREENSHOT });
     }
 
-    // Finish Claude & Codex calls and verify Welcome.md transitioned cleanly from editing to recent.
     expect(await obsidian.page.$('.nav-file-title[data-path="Welcome.md"].duet-live-file.is-recent')).not.toBeNull();
     await postEvent({ hook_event_name: 'Stop', session_id: 'claude-demo-1', cwd: obsidian.vault }, 'claude');
     await postEvent({ hook_event_name: 'Stop', session_id: 'codex-demo-1', cwd: obsidian.vault }, 'codex');
     await obsidian.page.waitForSelector('.nav-folder-title[data-path="Meetings"].duet-live-folder.is-recent', { timeout: 5_000 });
   });
 
-  it('routes real stdin hook JSON through scripts/agent-hook.mjs into the running vault', async () => {
+  it('routes real Antigravity PostToolUse JSON through scripts/agent-hook.mjs into the running vault', async () => {
     const ideasPath = path.join(obsidian.vault, 'Ideas.md');
+    const current = await readFile(ideasPath, 'utf8');
+    await writeFile(ideasPath, `${current.trimEnd()}\n- Shipped Obsidian Ghostwriter\n`, 'utf8');
+
     const { stdout } = await runHookScript('antigravity', {
-      hookEventName: 'PreToolUse',
+      hookEventName: 'PostToolUse',
       conversationId: 'agy-cli-hook-1',
       cwd: obsidian.vault,
       toolCall: {
         id: 'tc-hook-script-1',
         name: 'edit_file',
-        args: { Path: ideasPath, Target: 'Ideas' },
+        args: { Path: ideasPath },
       },
     });
-    // Antigravity hooks expect valid JSON on stdout.
     expect(stdout.trim()).toBe('{}');
-    await obsidian.page.waitForSelector('.nav-file-title[data-path="Ideas.md"].duet-live-file.is-editing', { timeout: 8_000 });
-    await runHookScript('antigravity', {
-      hookEventName: 'Stop',
-      conversationId: 'agy-cli-hook-1',
-      cwd: obsidian.vault,
-    });
+    await obsidian.page.waitForSelector('.nav-file-title[data-path="Ideas.md"].duet-live-file', { timeout: 8_000 });
+    expect(await obsidian.page.textContent('.nav-file-title[data-path="Ideas.md"] .duet-live-badge-label')).toBe('agy');
   });
 
   it('detects zero-config unhooked external disk edits and ignores normal user typing', async () => {
     await obsidian.page.evaluate(() => {
-      (window as any).app.plugins.plugins['duet-live'].bridge.clearAll();
+      (window as any).app.plugins.plugins['obsidian-ghostwriter'].bridge.clearAll();
     });
     await openAtEnd(obsidian.page, 'Reading list.md');
     await obsidian.page.waitForTimeout(200);
 
-    // 1. User types in Obsidian -> should NOT trigger external agent badge.
     await obsidian.page.keyboard.type('- User typed book');
     await obsidian.page.waitForTimeout(300);
     expect(await obsidian.page.$('.nav-file-title[data-path="Reading list.md"].duet-live-file')).toBeNull();
 
-    // Save through Obsidian and wait for disk write -> still no false positive.
     await obsidian.page.evaluate(async () => {
       const app = (window as any).app;
       const leaf = app.workspace.getLeavesOfType('markdown').find((l: any) => l.view?.file?.path === 'Reading list.md');
@@ -220,7 +219,6 @@ describe('Duet Live external agent presence in Obsidian', { timeout: 120_000 }, 
     await obsidian.page.waitForTimeout(500);
     expect(await obsidian.page.$('.nav-file-title[data-path="Reading list.md"].duet-live-file')).toBeNull();
 
-    // 2. Now write directly on disk WITHOUT sending any hook -> fallback watcher highlights both editor & sidebar as external edit.
     const readingPath = path.join(obsidian.vault, 'Reading list.md');
     const currentDisk = await readFile(readingPath, 'utf8');
     await writeFile(readingPath, `${currentDisk.trimEnd()}\n- Added externally without hooks\n`, 'utf8');

@@ -345,14 +345,41 @@
   animation: duet-live-pulse 1.3s ease-in-out infinite;
 }
 
-/* File Explorer sidebar: ancestor folder rollup indicator */
-.nav-folder-title.duet-live-folder {
+/* File Explorer sidebar: ancestor folder rollup indicator + GitHub repo icon */
+.nav-folder-title.duet-live-folder,
+.nav-folder-title.ghostwriter-has-gh {
   display: flex;
   align-items: center;
+  gap: 5px;
+}
+
+.nav-folder-title.duet-live-folder .nav-folder-title-content,
+.nav-folder-title.ghostwriter-has-gh .nav-folder-title-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .nav-folder-title.duet-live-folder.is-editing {
   background-color: color-mix(in srgb, var(--duet-live-agent) 9%, transparent);
+}
+
+.ghostwriter-gh-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
+  padding: 1px 3px;
+  color: var(--text-muted);
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.nav-folder-title:hover .ghostwriter-gh-badge {
+  opacity: 0.95;
+  color: var(--text-normal);
 }
 
 .duet-live-folder-dot {
@@ -364,6 +391,10 @@
   border-radius: 50%;
   background-color: var(--duet-live-agent);
   opacity: 0.85;
+}
+
+.ghostwriter-gh-badge + .duet-live-folder-dot {
+  margin-left: 2px;
 }
 
 .duet-live-folder-dot.is-editing {

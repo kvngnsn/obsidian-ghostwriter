@@ -1,7 +1,7 @@
 {
-  "name": "obsidian-duet-live",
-  "version": "0.7.0",
-  "description": "Live Google Docs-style agent edits and sidebar highlights in Obsidian for Antigravity (agy), Claude Code, and Codex (fork of nathanaday/obsidian-duet).",
+  "name": "obsidian-ghostwriter",
+  "version": "0.8.0",
+  "description": "Obsidian Ghostwriter: live Google Docs-style agent edits, sidebar presence, symlink mirror support, and GitHub repo badges for Antigravity (agy), Claude Code, and Codex (fork of nathanaday/obsidian-duet).",
   "license": "MIT",
   "type": "module",
   "scripts": {
