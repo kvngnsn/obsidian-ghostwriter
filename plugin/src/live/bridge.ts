@@ -6,6 +6,7 @@ import type * as Y from 'yjs';
 import type { LiveActivityTracker } from './activity.ts';
 import { hunksFromOps, locatePreviewRange } from './diff-state.ts';
 import type { LiveEditOverlay } from './editor-overlay.ts';
+import { InternalWriteTracker } from './internal-writes.ts';
 import type { VaultMirrorIndex } from './mirror.ts';
 import {
   type AgentColorOverrides,
@@ -124,8 +125,10 @@ export class ExternalAgentBridge implements HubObserver {
   private readonly shellSessions = new Map<string, ShellSessionHint>();
   /** Last known normalized text of notes, updated on open, user edits, and handled disk merges. */
   private readonly snapshots = new Map<string, string>();
+  private readonly internalWrites = new InternalWriteTracker();
   private readonly vaultPath: string;
   private stopHubObserver: (() => void) | undefined;
+  private stopVaultHooks: (() => void) | undefined;
   private runningPort: number | undefined;
   private readyAt = 0;
 
@@ -162,6 +165,18 @@ export class ExternalAgentBridge implements HubObserver {
   install(plugin: Plugin): void {
     this.readyAt = Date.now();
     this.stopHubObserver = this.hub.observe(this);
+    this.stopVaultHooks = this.internalWrites.installVaultHooks(this.app.vault);
+
+    // Captures every local editor mutation (Enter auto-list, Tab indent, Cmd+B/I, checkboxes, QuickAdd, autocorrect).
+    plugin.registerEvent(
+      this.app.workspace.on('editor-change', (editor, info) => {
+        const filePath = info.file?.path;
+        if (!filePath || this.overlay.isApplyingExternal) return;
+        const normalized = normalizeNewlines(editor.getValue());
+        this.snapshots.set(filePath, normalized);
+        this.internalWrites.recordModify(filePath, normalized);
+      }),
+    );
 
     plugin.registerEvent(
       this.app.vault.on('modify', (file) => {
@@ -181,6 +196,7 @@ export class ExternalAgentBridge implements HubObserver {
           this.snapshots.delete(oldPath);
           this.snapshots.set(file.path, snap);
         }
+        this.internalWrites.rename(oldPath, file.path);
         this.activity.rename(oldPath, file.path);
       }),
     );
@@ -188,6 +204,7 @@ export class ExternalAgentBridge implements HubObserver {
       this.app.vault.on('delete', (file) => {
         if (!(file instanceof TFile)) return;
         this.snapshots.delete(file.path);
+        this.internalWrites.remove(file.path);
         this.activity.remove(file.path);
       }),
     );
@@ -215,12 +232,15 @@ export class ExternalAgentBridge implements HubObserver {
   }
 
   async destroy(): Promise<void> {
+    this.stopVaultHooks?.();
+    this.stopVaultHooks = undefined;
     this.stopHubObserver?.();
     this.stopHubObserver = undefined;
     for (const writer of this.writers.values()) writer.dispose();
     this.writers.clear();
     this.shellSessions.clear();
     this.snapshots.clear();
+    this.internalWrites.clear();
     await this.stopServer();
   }
 
@@ -229,7 +249,9 @@ export class ExternalAgentBridge implements HubObserver {
   }
 
   recordUserDocChange(notePath: string, docText: string): void {
-    this.snapshots.set(notePath, normalizeNewlines(docText));
+    const normalized = normalizeNewlines(docText);
+    this.snapshots.set(notePath, normalized);
+    this.internalWrites.recordModify(notePath, normalized);
   }
 
   async jumpToActiveEdit(): Promise<boolean> {
@@ -266,6 +288,7 @@ export class ExternalAgentBridge implements HubObserver {
       text = note.content;
       if (tr.origin !== DISK_ORIGIN) return;
       if (!this.options.enabled() || !this.options.watchUnhookedEdits()) return;
+      if (this.internalWrites.consumeModify(note.path, text)) return;
       const ops = deltaOps(event.delta);
       if (!ops.length) return;
       const agent = this.recentShellAgent() ?? normalizeAgent('external', this.options.colors());
@@ -511,6 +534,7 @@ export class ExternalAgentBridge implements HubObserver {
     if (file.extension === 'md') {
       const diskText = normalizeNewlines(await this.app.vault.adapter.read(file.path).catch(() => ''));
       this.snapshots.set(file.path, diskText);
+      if (!shellAgent && this.internalWrites.consumeCreate(file.path, diskText)) return;
       if (!diskText && !shellAgent) return;
       const agent = shellAgent ?? normalizeAgent('external', this.options.colors());
       this.activity.recordEdit(file.path, agent, { addedChars: diskText.length, removedChars: 0, lastOffset: 0, status: 'Created' });
@@ -528,6 +552,14 @@ export class ExternalAgentBridge implements HubObserver {
 
   private async handleExternalMarkdownFile(file: TFile, explicitAgent?: LiveAgentMeta): Promise<void> {
     const diskText = normalizeNewlines(await this.app.vault.adapter.read(file.path).catch(() => ''));
+
+    // Never misattribute Obsidian's own internal saves (editor auto-save, formatting, checkboxes,
+    // Properties panel, QuickAdd, automatic link updates) as an external edit.
+    if (!explicitAgent && this.internalWrites.consumeModify(file.path, diskText)) {
+      this.snapshots.set(file.path, diskText);
+      return;
+    }
+
     const prevText = this.snapshots.get(file.path);
 
     if (prevText === undefined) {

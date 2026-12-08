@@ -200,14 +200,18 @@ describe('Obsidian Ghostwriter live presence and GitHub folder badges', { timeou
     expect(await obsidian.page.textContent('.nav-file-title[data-path="Ideas.md"] .duet-live-badge-label')).toBe('agy');
   });
 
-  it('detects zero-config unhooked external disk edits and ignores normal user typing', async () => {
+  it('detects zero-config unhooked external disk edits and ignores all in-Obsidian user edits', async () => {
     await obsidian.page.evaluate(() => {
       (window as any).app.plugins.plugins['obsidian-ghostwriter'].bridge.clearAll();
     });
     await openAtEnd(obsidian.page, 'Reading list.md');
     await obsidian.page.waitForTimeout(200);
 
+    // 1. Plain typing + Enter list auto-continuation + Tab indent (non-input CM6 transactions) + explicit save.
     await obsidian.page.keyboard.type('- User typed book');
+    await obsidian.page.keyboard.press('Enter');
+    await obsidian.page.keyboard.press('Tab');
+    await obsidian.page.keyboard.type('Nested note');
     await obsidian.page.waitForTimeout(300);
     expect(await obsidian.page.$('.nav-file-title[data-path="Reading list.md"].duet-live-file')).toBeNull();
 
@@ -218,7 +222,21 @@ describe('Obsidian Ghostwriter live presence and GitHub folder badges', { timeou
     });
     await obsidian.page.waitForTimeout(500);
     expect(await obsidian.page.$('.nav-file-title[data-path="Reading list.md"].duet-live-file')).toBeNull();
+    expect(await obsidian.page.$('.duet-live-added')).toBeNull();
 
+    // 2. Internal vault.process (Properties panel / checkbox / backlink updates) and vault.create with content.
+    await obsidian.page.evaluate(async () => {
+      const app = (window as any).app;
+      const file = app.vault.getFileByPath('Reading list.md');
+      await app.vault.process(file, (text: string) => `${text.trimEnd()}\n- [x] Checked inside Obsidian\n`);
+      await app.vault.create('User Created Note.md', '# Created inside Obsidian\n\nTemplate body\n');
+    });
+    await obsidian.page.waitForTimeout(700);
+    expect(await obsidian.page.$('.nav-file-title[data-path="Reading list.md"].duet-live-file')).toBeNull();
+    expect(await obsidian.page.$('.nav-file-title[data-path="User Created Note.md"].duet-live-file')).toBeNull();
+    expect(await obsidian.page.$('.duet-live-added')).toBeNull();
+
+    // 3. Genuine external disk write right afterward is still detected cleanly.
     const readingPath = path.join(obsidian.vault, 'Reading list.md');
     const currentDisk = await readFile(readingPath, 'utf8');
     await writeFile(readingPath, `${currentDisk.trimEnd()}\n- Added externally without hooks\n`, 'utf8');

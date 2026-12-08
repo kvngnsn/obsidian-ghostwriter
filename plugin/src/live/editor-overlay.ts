@@ -286,11 +286,16 @@ export class LiveEditOverlay {
   private readonly views = new Set<LiveOverlayView>();
   /** Pending hunks buffered briefly if a file is opened right after an edit. */
   private readonly recentByPath = new Map<string, { hunks: LiveHunk[]; caret?: { pos: number; agent: LiveAgentMeta; status?: string }; at: number }>();
+  private applyingExternalDepth = 0;
 
   constructor(
     private readonly app: App,
     readonly options: LiveOverlayOptions,
   ) {}
+
+  get isApplyingExternal(): boolean {
+    return this.applyingExternalDepth > 0;
+  }
 
   extension(): Extension {
     return [
@@ -409,9 +414,14 @@ export class LiveEditOverlay {
    */
   applyExternalText(path: string, ops: { from: number; to: number; insert: string }[], expectedBefore: string): boolean {
     let applied = false;
-    for (const view of this.views) {
-      if (view.path !== path) continue;
-      if (view.applyExternalOps(ops, expectedBefore)) applied = true;
+    this.applyingExternalDepth++;
+    try {
+      for (const view of this.views) {
+        if (view.path !== path) continue;
+        if (view.applyExternalOps(ops, expectedBefore)) applied = true;
+      }
+    } finally {
+      this.applyingExternalDepth--;
     }
     return applied;
   }
